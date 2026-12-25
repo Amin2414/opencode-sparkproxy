@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Controls::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
@@ -650,6 +651,102 @@ pub fn disconnect(cancel: &dyn Fn() -> bool) -> bool {
     );
     log::info!("disconnect: {}", if ok { "ok" } else { "alınmadı" });
     ok
+}
+
+/// Stops the SparkProxy tunnel Windows service (best effort; the service runs
+/// as LocalSystem, so this usually needs administrator rights).
+fn stop_tunnel_service() -> bool {
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
+        SERVICE_CONTROL_STOP, SERVICE_STATUS, SERVICE_STOP,
+    };
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+            return false;
+        };
+        let name = util::wide("SparkProxyTunnel");
+        let ok = (|| -> bool {
+            let Ok(svc) = OpenServiceW(scm, PCWSTR(name.as_ptr()), SERVICE_STOP) else {
+                return false;
+            };
+            let mut status = SERVICE_STATUS::default();
+            let r = ControlService(svc, SERVICE_CONTROL_STOP, &mut status).is_ok();
+            let _ = CloseServiceHandle(svc);
+            r
+        })();
+        let _ = CloseServiceHandle(scm);
+        ok
+    }
+}
+
+/// Ends all SparkProxy VPN tasks: disconnects (if still connected), stops the
+/// tunnel service when permitted, terminates the GUI/helper/tunnel processes
+/// that belong to the current user and waits for the VPN adapter to go down.
+/// Returns the number of processes terminated.
+pub fn terminate_all() -> usize {
+    let _ = disconnect(&|| false);
+    let svc_stopped = stop_tunnel_service();
+    const NAMES: &[&str] = &[
+        "SparkProxy.exe",
+        "spark-agent.exe",
+        "spark-client.exe",
+        "spark-tunnel.exe",
+    ];
+    let mut killed = 0usize;
+    for _ in 0..3 {
+        let procs = win::list_processes();
+        let mut found = false;
+        let mut killed_this_round = false;
+        for p in procs {
+            if NAMES.iter().any(|n| p.name.eq_ignore_ascii_case(n)) {
+                found = true;
+                if win::terminate_pid(p.pid) {
+                    killed += 1;
+                    killed_this_round = true;
+                }
+            }
+        }
+        if !found {
+            break;
+        }
+        // Wait for the processes to exit (or for the access-denied ones to
+        // prove they cannot be terminated) before re-checking.
+        let deadline = Instant::now() + Duration::from_millis(1600);
+        while Instant::now() < deadline {
+            let still = win::list_processes()
+                .iter()
+                .any(|p| NAMES.iter().any(|n| p.name.eq_ignore_ascii_case(n)));
+            if !still {
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        if !killed_this_round {
+            break;
+        }
+    }
+    for _ in 0..20 {
+        if !win::tunnel_adapter_up() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let left: Vec<String> = win::list_processes()
+        .into_iter()
+        .filter(|p| NAMES.iter().any(|n| p.name.eq_ignore_ascii_case(n)))
+        .map(|p| format!("{}({})", p.name, p.pid))
+        .collect();
+    log::info!(
+        "SparkProxy VPN sonlandırıldı: {} proses, xidmət stop: {}, qalan: {}",
+        killed,
+        svc_stopped,
+        if left.is_empty() {
+            "yoxdur".to_string()
+        } else {
+            left.join(", ")
+        }
+    );
+    killed
 }
 
 pub fn find_country(code: &str) -> Option<&'static Country> {

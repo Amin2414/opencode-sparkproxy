@@ -826,6 +826,36 @@ fn sleep_interruptible(shared: &SharedUi, ms: u64) {
     }
 }
 
+/// OpenCode ended: stop watching, disconnect the VPN, terminate all SparkProxy
+/// VPN tasks and get ready to exit — this also ends the OpenCode-SparkProxy
+/// tray app itself.
+fn shutdown_all_on_opencode_end(
+    shared: &SharedUi,
+    worker: &mut Option<WatcherHandle>,
+    worker_key: &mut Option<(u32, u16, String)>,
+    test_injected: &mut bool,
+    test_started: &mut Option<Instant>,
+    paused: bool,
+) {
+    if let Some(w) = worker.take() {
+        *worker_key = None;
+        w.stop();
+    }
+    log::info!("OpenCode bağlandı → SparkProxy VPN və OpenCode-SparkProxy sonlandırılır");
+    let _ = spark::disconnect(&|| false);
+    let killed = spark::terminate_all();
+    *test_injected = false;
+    *test_started = None;
+    refresh_snapshot(shared, paused, false, false);
+    shared.set_event(
+        format!(
+            "OpenCode bağlandı — SparkProxy VPN sonlandırıldı ({} proses)",
+            killed
+        ),
+        false,
+    );
+}
+
 pub fn run_engine(shared: Arc<SharedUi>, opts: EngineOptions) -> i32 {
     log::info!(
         "watcher başladı (pid={}, test_limit={})",
@@ -841,6 +871,7 @@ pub fn run_engine(shared: Arc<SharedUi>, opts: EngineOptions) -> i32 {
     let mut test_injected = false;
     let mut test_started: Option<Instant> = None;
     let mut exit_code = 0;
+    let mut cleanup_done = false;
 
     loop {
         if shared.exit_requested.load(Ordering::SeqCst) {
@@ -890,7 +921,26 @@ pub fn run_engine(shared: Arc<SharedUi>, opts: EngineOptions) -> i32 {
                 }
             }
             cached_svc = None;
-            refresh_snapshot(&shared, paused, false, false);
+            let oc_now = !opencode::find_desktop_pids().is_empty();
+            if was_oc_running && !oc_now {
+                // OpenCode ended while automation was paused: still clean up
+                // SparkProxy VPN tasks and end the tray app.
+                cleanup_done = true;
+                shutdown_all_on_opencode_end(
+                    &shared,
+                    &mut worker,
+                    &mut worker_key,
+                    &mut test_injected,
+                    &mut test_started,
+                    paused,
+                );
+                was_oc_running = false;
+                exit_code = 0;
+                shared.exit_requested.store(true, Ordering::SeqCst);
+                break;
+            }
+            was_oc_running = oc_now;
+            refresh_snapshot(&shared, paused, oc_now, false);
             sleep_interruptible(&shared, 400);
             continue;
         }
@@ -926,29 +976,26 @@ pub fn run_engine(shared: Arc<SharedUi>, opts: EngineOptions) -> i32 {
             log::info!("OpenCode işləyir (desktop pid={:?})", desks);
         }
         if !oc_running && was_oc_running {
-            // OpenCode closed manually (or crashed) -> stop watching + disconnect VPN.
-            log::info!("OpenCode bağlandı → monitorinq dayandırılır və VPN ayrılır");
-            if let Some(w) = worker.take() {
-                worker_key = None;
-                w.stop();
-            }
-            cached_svc = None;
-            test_injected = false;
-            test_started = None;
-            let ok = spark::disconnect(&|| shared.exit_requested.load(Ordering::SeqCst));
-            if ok {
-                shared.set_event("OpenCode bağlandı — VPN ayrıldı", false);
-            } else {
-                shared.set_event("OpenCode bağlandı — VPN ayrılmadı", true);
-            }
-            refresh_snapshot(&shared, paused, false, false);
+            // OpenCode closed manually (or crashed): stop watching, end all
+            // SparkProxy VPN tasks and exit the tray app.
+            let was_test = opts.exit_after_test && test_injected;
+            cleanup_done = true;
+            shutdown_all_on_opencode_end(
+                &shared,
+                &mut worker,
+                &mut worker_key,
+                &mut test_injected,
+                &mut test_started,
+                paused,
+            );
             was_oc_running = false;
-            if opts.exit_after_test && test_injected {
+            if was_test {
                 exit_code = 2;
-                break;
+            } else {
+                exit_code = 0;
+                shared.exit_requested.store(true, Ordering::SeqCst);
             }
-            sleep_interruptible(&shared, 400);
-            continue;
+            break;
         }
         was_oc_running = oc_running;
 
@@ -1031,8 +1078,14 @@ pub fn run_engine(shared: Arc<SharedUi>, opts: EngineOptions) -> i32 {
         log::info!("TEST: OpenCode/servis tapılmadı, çıxılır");
     }
     log::info!("watcher dayandı");
-    if opts.disconnect_on_exit && !paused {
-        let _ = spark::disconnect(&|| false);
+    if opts.disconnect_on_exit && !cleanup_done {
+        if !paused {
+            let _ = spark::disconnect(&|| false);
+        }
+        if !opts.exit_after_test {
+            // Tray exit / normal shutdown: end all SparkProxy VPN tasks too.
+            spark::terminate_all();
+        }
     }
     shared.engine_done.store(true, Ordering::SeqCst);
     exit_code

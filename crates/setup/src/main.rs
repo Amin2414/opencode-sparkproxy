@@ -7,11 +7,11 @@
 //! [app.exe][SparkProxy-Windows-x64-Setup.exe][manifest JSON][manifest_len u64 LE]["OCSP_SETUP_PAYLOAD_V1"]
 //! ```
 //!
-//! The installer extracts everything to a temp folder, silently installs
-//! SparkProxy if it is missing (the official installer may show a UAC prompt),
-//! copies the tray app to `%LOCALAPPDATA%\Programs\OpenCode-SparkProxy`, writes
-//! the HKCU autostart + uninstall registry entries and starts the tray app.
-//! No administrator rights are needed for our own files.
+//! The installer extracts everything to a temp folder, silently installs /
+//! updates SparkProxy VPN from the bundled official installer (may show a UAC
+//! prompt), copies the tray app to `%LOCALAPPDATA%\Programs\OpenCode-SparkProxy`,
+//! writes the HKCU autostart + uninstall registry entries and starts the tray
+//! app. No administrator rights are needed for our own files.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -20,9 +20,9 @@ use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use windows::core::PCWSTR;
@@ -157,13 +157,33 @@ fn parse_payload(exe: &[u8]) -> Result<Payload, String> {
     })
 }
 
-fn run_quiet(exe: &Path, args: &[&str]) -> bool {
-    Command::new(exe)
+/// Runs a command silently and waits up to `timeout`. Returns
+/// `(exited_successfully, still_running_after_timeout)`.
+fn run_quiet_wait(exe: &Path, args: &[&str], timeout: Duration) -> (bool, bool) {
+    let Ok(mut child) = Command::new(exe)
         .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .spawn()
+    else {
+        return (false, false);
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return (status.success(), false),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    // Probably waiting for a UAC prompt — leave it running.
+                    return (true, true);
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            Err(_) => return (false, false),
+        }
+    }
 }
 
 fn kill_running_app() {
@@ -171,8 +191,39 @@ fn kill_running_app() {
     // tray instance holding our installed exe.
     let _ = Command::new("taskkill.exe")
         .args(["/F", "/IM", APP_EXE_NAME])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .output();
+}
+
+/// Stops SparkProxy VPN tasks before the bundled installer runs, so its
+/// files can be replaced.
+fn stop_spark_tasks_for_setup() {
+    let _ = Command::new("sc.exe")
+        .args(["stop", "SparkProxyTunnel"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    for name in [
+        "SparkProxy.exe",
+        "spark-agent.exe",
+        "spark-client.exe",
+        "spark-tunnel.exe",
+        "SparkProxyHelper.exe",
+    ] {
+        let _ = Command::new("taskkill.exe")
+            .args(["/F", "/T", "/IM", name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    thread::sleep(Duration::from_millis(800));
 }
 
 fn copy_with_retry(src: &Path, dst: &Path) -> Result<(), String> {
@@ -239,31 +290,45 @@ fn install() -> Result<String, String> {
             .map_err(|e| format!("SparkProxy quraşdırıcısı yazılmadı: {}", e))?;
     }
 
-    // 1) SparkProxy VPN (official installer) if it is not installed yet.
-    let mut spark_note;
+    // 0) Stop any old tray instance early so it cannot interfere with the
+    //    SparkProxy installation.
+    kill_running_app();
+    thread::sleep(Duration::from_millis(400));
+
+    // 1) SparkProxy VPN (official installer): always install/update it silently.
+    let spark_note;
     let spark_exe = spark_dir().join("SparkProxy.exe");
-    if spark_exe.is_file() {
-        spark_note = "SparkProxy VPN artıq quraşdırılıb.".to_string();
-    } else if temp_spark.is_file() && payload.manifest.spark_size > 0 {
-        let ok = run_quiet(&temp_spark, &["/S"]);
-        let mut installed = spark_exe.is_file();
+    let spark_was_installed = spark_exe.is_file();
+    if temp_spark.is_file() && payload.manifest.spark_size > 0 {
+        stop_spark_tasks_for_setup();
+        let (ok, still_running) = run_quiet_wait(&temp_spark, &["/S"], Duration::from_secs(90));
+        let mut installed = false;
         for _ in 0..20 {
-            if installed {
+            if spark_exe.is_file() {
+                installed = true;
                 break;
             }
             thread::sleep(Duration::from_millis(500));
-            installed = spark_exe.is_file();
         }
-        if installed {
-            spark_note = "SparkProxy VPN quraşdırıldı.".to_string();
-        } else if ok {
-            // The NSIS extractor may finish in a child process; trust it.
-            spark_note = "SparkProxy VPN quraşdırıcısı işə salındı.".to_string();
+        spark_note = if still_running {
+            "SparkProxy VPN quraşdırıcısı işə salındı (davam edir; UAC təsdiqi lazım ola bilər)."
+                .to_string()
+        } else if ok && installed {
+            if spark_was_installed {
+                "SparkProxy VPN yeniləndi (artıq quraşdırılmışdı).".to_string()
+            } else {
+                "SparkProxy VPN quraşdırıldı.".to_string()
+            }
+        } else if installed {
+            "SparkProxy VPN quraşdırılıb (yenidən quraşdırma tamamlanmadı — UAC rədd edilmiş ola bilər)."
+                .to_string()
         } else {
-            spark_note = "SparkProxy VPN quraşdırıcısı tamamlanmadı (UAC rədd edilmiş ola bilər). \
+            "SparkProxy VPN quraşdırıcısı tamamlanmadı (UAC rədd edilmiş ola bilər).\n\
 SparkProxy-ni əl ilə quraşdırın."
-                .to_string();
-        }
+                .to_string()
+        };
+    } else if spark_was_installed {
+        spark_note = "SparkProxy VPN artıq quraşdırılıb (quraşdırıcı paketə daxil edilməyib).".to_string();
     } else {
         spark_note = "SparkProxy quraşdırıcısı quraşdırma paketinə daxil edilməyib.".to_string();
     }
@@ -320,7 +385,7 @@ Avtomatik başlatma: aktiv (Windows açılanda işə düşür)\n\
 Tray ikonu: {}\n\n\
 {}{}\n\n\
 Qeyd: «continue» göndərmək üçün OpenCode-da ən azı bir söhbət açıq olmalıdır. \
-OpenCode bağlananda VPN avtomatik ayrılır, yenidən açılanda izləmə davam edir.",
+OpenCode bağlananda SparkProxy VPN tapşırıqları və OpenCode-SparkProxy sonlandırılır.",
         version,
         exe_path,
         if uninst_ok {

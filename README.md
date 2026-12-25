@@ -9,7 +9,7 @@ OpenCode-un pulsuz gündəlik limiti dolanda tətbiq:
 3. OpenCode-u yenidən başladır,
 4. **eyni söhbətə** (session-a) avtomatik `continue` göndərir.
 
-Bütün bunlar sistem treydəki ikondan idarə olunur: vəziyyət, bu gün istifadə olunan ölkələr, dayandır/başlat, VPN-i ayır, log, çıxış.
+Bütün bunlar sistem treydəki ikondan idarə olunur: vəziyyət, bu gün istifadə olunan ölkələr, dayandır/başlat, VPN-i ayır, log, çıxış. **OpenCode bağlananda** izləmə dayanır, SparkProxy VPN tapşırıqları sonlandırılır və OpenCode-SparkProxy tətbiqi özü də çıxır.
 
 > Müəllif: **Amin İsmayılov** &lt;a1000.ism@gmail.com&gt; · Qrup: M656a2 · Tələbə ID: M2026201206
 > Lisenziya: MIT
@@ -29,7 +29,7 @@ Bütün bunlar sistem treydəki ikondan idarə olunur: vəziyyət, bu gün istif
   - **Haqqında**, **Çıxış**.
 - **Limitin aşkarlanması iki mənbədən**: OpenCode SSE axını (`/api/event`, strukturlaşdırılmış `data.error`) və `opencode.log` quyruğu (`level=ERROR` + `Free usage limit reached` + `Failed to drain Session` / `AI.Error.QuotaExceeded`).
 - **Bütün OpenCode sessiyaları bağlanır**, sonra təkrar limit hadisələri (SSE + log eyni xətanı iki dəfə verir) 4 saniyəlik sakitləşmə pəncərəsi və "floor" məntiqi ilə süzülür — dövrə yalnız bir dəfə işləyir.
-- **OpenCode bağlananda** (əl ilə və ya crash): izləmə dayanır, SparkProxy VPN avtomatik ayrılır. **OpenCode yenidən açılanda** izləmə özü davam edir.
+- **OpenCode bağlananda** (əl ilə və ya crash): izləmə dayanır, VPN ayrılır, **bütün SparkProxy VPN tapşırıqları** (`SparkProxy.exe`, `spark-agent.exe`, `spark-client.exe`, `spark-tunnel.exe`; xidməti dayandırmaq cəhdi də edilir) sonlandırılır və **OpenCode-SparkProxy tətbiqi özü çıxır**. Limit emalı zamanı OpenCode-un müvəqqəti bağlanması bu təmizləməni tetikləmir. Növbəti dəfə OpenCode-SparkProxy-ni işə salın (və ya Windows-a yenidən giriş edin — autostart işə salır).
 - **Gündəlik ölkə hesabatı** `%LOCALAPPDATA%\OpenCode-SparkProxy\state.json` faylında saxlanılır və **00:00 UTC**-də (Bakı vaxtı ilə 04:00) avtomatik sıfırlanır. Hər ölkə gündə ən çox bir dəfə istifadə olunur.
 - **İşləməyən ölkələr yadda saxlanılır**: qoşulmaq alınmayan və ya `continue` göndərildikdən sonra limit dərhal (≤ 20 san) yenidən gələn ölkə `bad` siyahısına yazılır və **növbəti dəfə ölkə dəyişmə sırasının ən sonunda** sınanılır. Siyahı gün dəyişəndə silinmir; ölkə sonradan limiti keçəndə avtomatik siyahıdan çıxarılır. Əl ilə təmizləmək üçün: `--forget-bad`.
 - **Bütün ölkələr bitibsə** və ya 3 ardıcıl qoşulma cəhdi uğursuz olubsa: OpenCode yenə də açılır, `continue` göndərilmir və izahedici popup göstərilir.
@@ -45,7 +45,8 @@ Bütün bunlar sistem treydəki ikondan idarə olunur: vəziyyət, bu gün istif
 
 1. `OpenCode-SparkProxy-Setup.exe` faylını işə salın (SmartScreen xəbərdarlığı çıxsa: *More info → Run anyway*).
 2. Quraşdırıcı:
-   - SparkProxy VPN quraşdırılmayıbsa, rəsmi `SparkProxy-Windows-x64-Setup.exe`-i səssiz (`/S`) işə salır (UAC təsdiqi tələb oluna bilər),
+   - əvvəlcə köhnə tray nüsxəsini və işləyən SparkProxy tapşırıqlarını dayandırır,
+   - **həmişə** paketə daxil edilmiş rəsmi `SparkProxy-Windows-x64-Setup.exe`-i səssiz (`/S`) işə salır — SparkProxy VPN quraşdırılır və ya yenilənir (xidmət üçün UAC təsdiqi tələb oluna bilər),
    - tray tətbiqini `%LOCALAPPDATA%\Programs\OpenCode-SparkProxy\opencode-sparkproxy.exe` qovluğuna köçürür,
    - `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` açarına `OpenCodeSparkProxy = "<exe>" --autostart` yazır (Windows açılanda avtomatik başlayır),
    - `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenCode-SparkProxy` qeydini yaradır ("Proqramlar və xüsusiyyətlər" siyahısında görünür),
@@ -70,8 +71,8 @@ Portable versiya autostart və Uninstall qeydləri yazmır. SparkProxy VPN əvv�
 - Tray ikonuna **sağ və ya sol klik** → menyu.
 - **Avtomatikanı dayandır**: izləmə dayanır və VPN ayrılır. **Avtomatikanı başlat**: yenidən başlayır.
 - **VPN-i ayır**: yalnız VPN-i ayırır, izləmə davam edir (növbəti limitdə yenidən qoşulacaq).
-- **Çıxış**: tətbiqi bağlayır, izləməni dayandırır və VPN-i ayırır (dayandırılmış vəziyyətdə deyilsə).
-- OpenCode-u əl ilə bağlasanız: ikon boz olur, VPN ayrılır, izləmə dayanır. OpenCode-u yenidən açanda ikon yaşıl olur və izləmə davam edir.
+- **Çıxış**: tətbiqi bağlayır, izləməni dayandırır, VPN-i ayırır və SparkProxy VPN tapşırıqlarını sonlandırır.
+- OpenCode-u əl ilə bağlasanız: izləmə dayanır, VPN ayrılır, SparkProxy VPN tapşırıqları sonlandırılır və OpenCode-SparkProxy tətbiqi çıxır (tray ikonu da itir). Yenidən izləmək üçün OpenCode-SparkProxy-ni işə salın (Windows girişində autostart avtomatik başladır).
 - Limit gələndə tray-da qısa status görünür: OpenCode sessiyaları bağlanır → VPN dəyişdirilir → OpenCode başladılır → `continue` göndərilir.
 
 ### Limit zamanı nə baş verir (addım-addım)
