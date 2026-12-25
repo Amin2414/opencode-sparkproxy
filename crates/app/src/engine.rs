@@ -31,6 +31,10 @@ use crate::log;
 
 pub const QUIET_MS: i64 = 4000;
 pub const MAX_PENDING_MS: i64 = 90_000;
+/// If the free limit comes back this soon after `continue` was sent in the
+/// country we just switched to, that country could not bypass the limit and
+/// is remembered as not working (tried last from then on).
+pub const QUICK_FAIL_MS: i64 = 20_000;
 const CONTINUE_TEXT: &str = "continue";
 const ALL_USED_TEXT: &str = "Bütün SparkProxy ölkələri bu gün üçün istifadə olunub ({used}/{total}).\n\nOpenCode-un pulsuz limiti hələ də doludur; bu gün üçün əlavə ölkə qalmadı.\nLimit 00:00 UTC-də (Bakı vaxtı ilə 04:00) sıfırlanır — sabah yenidən işləyəcək.\n\n«continue» göndərilmədi.";
 const CONNECT_FAIL_TEXT: &str = "SparkProxy VPN-ə qoşulmaq alınmadı (ardıcıl 3 cəhd uğursuz).\n\nBu gün istifadə olunmuş ölkələr: {used}/{total}.\n«continue» göndərilmədi. SparkProxy pəncərəsini açıb vəziyyəti yoxlayın.";
@@ -46,6 +50,7 @@ pub struct UiSnapshot {
     pub spark_country: String,
     pub spark_selected: String,
     pub used: Vec<String>,
+    pub bad: Vec<String>,
     pub last_event: String,
     pub error: bool,
 }
@@ -331,7 +336,7 @@ impl LimitHandler {
         }
     }
 
-    fn handle(&self, sid: String, _when: i64) {
+    fn handle(&self, sid: String, when: i64) {
         log::info!("=== FREE LİMİT AŞKARLANDI: session={} ===", sid);
         self.mark_now(&sid);
         self.restarting.store(true, Ordering::SeqCst);
@@ -344,8 +349,33 @@ impl LimitHandler {
             self.stop.load(Ordering::SeqCst) || self.shared.exit_requested.load(Ordering::SeqCst)
         };
 
+        // 0) Did the country we switched to for the previous limit actually
+        //    bypass it? If the limit came right back after `continue`, that
+        //    country does not work: remember it and try it last next time.
+        let mut st = spark::spark_status();
+        if let Some(ls) = state::take_last_switch() {
+            if st.connected && st.conn_key.eq_ignore_ascii_case(&ls.code) {
+                let elapsed_ms = when.saturating_sub(ls.at).max(0);
+                if elapsed_ms <= QUICK_FAIL_MS {
+                    log::warning!(
+                        "{} [{}] limiti keçə bilmədi: 'continue'dan {} san sonra yenidən limit — işləməyən kimi yadda saxlanıldı",
+                        crate::countries::name_of(&ls.code),
+                        ls.code,
+                        elapsed_ms / 1000
+                    );
+                    state::mark_bad(&ls.code);
+                    self.shared.set_event(
+                        format!("{} [{}] işləmədi — sıranın sonuna qoyuldu", ls.code, ls.code),
+                        false,
+                    );
+                } else {
+                    state::unmark_bad(&ls.code);
+                }
+            }
+        }
+        st = spark::spark_status();
+
         // 1) The currently connected country is considered spent.
-        let st = spark::spark_status();
         if st.connected && !st.conn_key.is_empty() {
             log::info!(
                 "hazırkı qoşulma: {} (bu ölkə istifadə olunmuş sayılır)",
@@ -370,11 +400,9 @@ impl LimitHandler {
         let mut fails = 0u32;
         while !cancel() {
             let used = state::used_list();
-            let remaining: Vec<Country> = COUNTRIES
-                .iter()
-                .copied()
-                .filter(|c| !used.iter().any(|u| u.eq_ignore_ascii_case(c.code)))
-                .collect();
+            // Not-working countries (remembered from earlier failures) are
+            // placed at the end of the sequence.
+            let remaining = state::sequence(&used, &state::bad_list());
             if remaining.is_empty() || fails >= 3 {
                 let text = if remaining.is_empty() {
                     all_used_text(used.len())
@@ -411,6 +439,7 @@ impl LimitHandler {
                 break;
             }
             fails += 1;
+            state::mark_bad(cand.code);
             log::warning!(
                 "qoşulma alınmadı ({}/3): {} [{}] — növbəti ölkə sınanacaq",
                 fails,
@@ -452,13 +481,18 @@ impl LimitHandler {
                         } else {
                             let ok = opencode::send_prompt(&svc, &sid, CONTINUE_TEXT, &cancel);
                             if ok {
+                                let code = target.unwrap().code;
+                                // Remember which country was switched to and when its
+                                // `continue` was sent; the next limit will tell whether
+                                // this country actually bypassed the limit.
+                                state::set_last_switch(code, util::now_ms());
                                 log::info!(
                                     "=== 'continue' göndərildi: session={} (ölkə {}) ===",
                                     sid,
-                                    target.unwrap().code
+                                    code
                                 );
                                 self.shared.set_event(
-                                    format!("'continue' göndərildi — {}", target.unwrap().code),
+                                    format!("'continue' göndərildi — {}", code),
                                     false,
                                 );
                             } else {
@@ -473,6 +507,11 @@ impl LimitHandler {
                                 "yeni OpenCode servisi/sessiyası tapılmadı (session={})",
                                 sid
                             );
+                            // OpenCode could not come up behind this country's
+                            // VPN: remember it as not working (tried last).
+                            if let Some(t) = target {
+                                state::mark_bad(t.code);
+                            }
                             popup("OpenCode yenidən başladıldı, amma cari söhbət/servis tapılmadı.\n\n«continue» göndərilmədi.");
                             self.mark_now(&sid);
                             self.shared
@@ -758,6 +797,7 @@ impl Default for EngineOptions {
 fn refresh_snapshot(shared: &SharedUi, paused: bool, oc_running: bool, service_found: bool) {
     let st = spark::spark_status();
     let used = state::used_list();
+    let bad = state::bad_list();
     let mut s = shared.snap.lock().unwrap_or_else(|e| e.into_inner());
     s.paused = paused;
     s.oc_running = oc_running;
@@ -770,6 +810,7 @@ fn refresh_snapshot(shared: &SharedUi, paused: bool, oc_running: bool, service_f
     };
     s.spark_selected = st.selected.clone();
     s.used = used;
+    s.bad = bad;
 }
 
 fn sleep_interruptible(shared: &SharedUi, ms: u64) {

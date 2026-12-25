@@ -150,16 +150,26 @@ fn open_log() {
 }
 
 fn show_about(hwnd: HWND) {
+    let bad = crate::state::bad_list();
+    let bad_line = if bad.is_empty() {
+        "İşləməyən ölkələr: —".to_string()
+    } else {
+        format!("İşləməyən ölkələr (sonda sınanır): {}", bad.join(", "))
+    };
     let text = format!(
         "OpenCode-SparkProxy {}\n\n\
 OpenCode-un pulsuz gündəlik limiti dolanda bütün OpenCode pəncərələrini bağlayır, \
 SparkProxy VPN-i növbəti istifadə olunmamış ölkəyə keçirir, OpenCode-u yenidən açır \
 və cari söhbətə «continue» göndərir.\n\n\
+İşləməyən ölkələr (qoşulmayan və ya limiti keçməyən) yadda saxlanılır və \
+növbəti dəfə ölkə dəyişmə sırasının sonunda sınanır.\n\n\
 Bu gün istifadə olunan ölkələr: {}/{}\n\
+{}\n\
 Log: {}",
         env!("CARGO_PKG_VERSION"),
         crate::state::used_list().len(),
         COUNTRIES.len(),
+        bad_line,
         util::log_file().display()
     );
     let wtext = util::wide(&text);
@@ -236,6 +246,24 @@ unsafe fn show_menu(ctx: &mut TrayCtx) {
             COUNTRIES.len()
         ));
         let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(title.as_ptr()));
+    }
+
+    // Countries remembered as not working (tried last next time)
+    if !snap.bad.is_empty() {
+        if let Ok(sub) = CreatePopupMenu() {
+            for code in snap.bad.iter() {
+                let label = match crate::countries::by_code(code) {
+                    Some(c) => format!("{} [{}]", c.name, code),
+                    None => code.clone(),
+                };
+                menu_append(sub, MF_STRING | MF_GRAYED, 0, &label);
+            }
+            let title = util::wide(&format!(
+                "İşləməyən ölkələr — sıranın sonunda ({})",
+                snap.bad.len()
+            ));
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(title.as_ptr()));
+        }
     }
     menu_separator(menu);
 

@@ -51,6 +51,7 @@ fn print_help() {
 opencode-sparkproxy [--autostart] [--console]   Tray tətbiqi (default)\n  \
 opencode-sparkproxy --status                     Vəziyyəti göstər (JSON)\n  \
 opencode-sparkproxy --disconnect                 SparkProxy VPN-i ayır\n  \
+opencode-sparkproxy --forget-bad                 İşləməyən ölkələr yaddaşını təmizlə\n  \
 opencode-sparkproxy --spark-select <CODE>        SparkProxy-də ölkə seç (test)\n  \
 opencode-sparkproxy --test-limit <ses_...> --exit-after-test [--allow-multi]\n  \
 opencode-sparkproxy --uninstall [--silent]       Tətbiqi sil\n  \
@@ -68,6 +69,7 @@ fn cmd_status() {
     };
     let st = spark::spark_status();
     let used = state::used_list();
+    let bad = state::bad_list();
     let j = serde_json::json!({
         "version": VERSION,
         "opencode_running": !desks.is_empty(),
@@ -80,6 +82,8 @@ fn cmd_status() {
         "spark_selected": st.selected,
         "used_today": used,
         "used_count": used.len(),
+        "bad_countries": bad,
+        "bad_count": bad.len(),
         "total_countries": countries::COUNTRIES.len(),
         "state_file": util::state_file().display().to_string(),
         "log_file": util::log_file().display().to_string(),
@@ -123,6 +127,15 @@ fn cmd_disconnect() -> i32 {
     } else {
         1
     }
+}
+
+fn cmd_forget_bad() -> i32 {
+    let n = state::clear_bad();
+    println!(
+        "İşləməyən ölkələr siyahısı təmizləndi ({} ölkə silindi).",
+        n
+    );
+    0
 }
 
 fn cmd_uninstall(silent: bool) -> i32 {
@@ -249,6 +262,11 @@ fn main() {
         attach_console();
         log::init(false);
         std::process::exit(cmd_disconnect());
+    }
+    if has("--forget-bad") {
+        attach_console();
+        log::init(false);
+        std::process::exit(cmd_forget_bad());
     }
     if let Some(code) = value_of("--spark-select") {
         attach_console();

@@ -22,6 +22,7 @@ Bütün bunlar sistem treydəki ikondan idarə olunur: vəziyyət, bu gün istif
 - **Tray menyusu** (sağ və ya sol klik):
   - OpenCode və SparkProxy VPN vəziyyəti (qoşulu ölkə, seçilmiş ölkə, cari əməliyyat),
   - **Bu gün istifadə olunan ölkələr (N/125)** alt menyusu,
+  - **İşləməyən ölkələr — sıranın sonunda** alt menyusu (yadda saxlanılan işləməyən ölkələr),
   - **Avtomatikanı dayandır / başlat**,
   - **VPN-i ayır**,
   - **Watcher logunu aç** (Notepad-də `watcher.log`),
@@ -30,6 +31,7 @@ Bütün bunlar sistem treydəki ikondan idarə olunur: vəziyyət, bu gün istif
 - **Bütün OpenCode sessiyaları bağlanır**, sonra təkrar limit hadisələri (SSE + log eyni xətanı iki dəfə verir) 4 saniyəlik sakitləşmə pəncərəsi və "floor" məntiqi ilə süzülür — dövrə yalnız bir dəfə işləyir.
 - **OpenCode bağlananda** (əl ilə və ya crash): izləmə dayanır, SparkProxy VPN avtomatik ayrılır. **OpenCode yenidən açılanda** izləmə özü davam edir.
 - **Gündəlik ölkə hesabatı** `%LOCALAPPDATA%\OpenCode-SparkProxy\state.json` faylında saxlanılır və **00:00 UTC**-də (Bakı vaxtı ilə 04:00) avtomatik sıfırlanır. Hər ölkə gündə ən çox bir dəfə istifadə olunur.
+- **İşləməyən ölkələr yadda saxlanılır**: qoşulmaq alınmayan və ya `continue` göndərildikdən sonra limit dərhal (≤ 20 san) yenidən gələn ölkə `bad` siyahısına yazılır və **növbəti dəfə ölkə dəyişmə sırasının ən sonunda** sınanılır. Siyahı gün dəyişəndə silinmir; ölkə sonradan limiti keçəndə avtomatik siyahıdan çıxarılır. Əl ilə təmizləmək üçün: `--forget-bad`.
 - **Bütün ölkələr bitibsə** və ya 3 ardıcıl qoşulma cəhdi uğursuz olubsa: OpenCode yenə də açılır, `continue` göndərilmir və izahedici popup göstərilir.
 - **Yüksək hüquq tələb etmir** (per-user quraşdırma, `%LOCALAPPDATA%\Programs\OpenCode-SparkProxy`). Yalnız SparkProxy-nin rəsmi quraşdırıcısı işə düşəndə UAC pəncərəsi çıxa bilər.
 - **Statik CRT** (`+crt-static`): Visual C++ redistributable tələb olunmur; Windows 10/11 x64.
@@ -76,9 +78,9 @@ Portable versiya autostart və Uninstall qeydləri yazmır. SparkProxy VPN əvv�
 
 1. Bağlı olduğunuz ölkə "bu gün istifadə olunmuş" kimi qeyd edilir.
 2. `OpenCode.exe` (bütün main/renderer/GPU/crashpad prosesləri), `opencode-cli.exe`, `opencode-pty.exe` bağlanır və proseslərin getməsi gözlənilir.
-3. `state.json`-da olmayan ilk ölkə seçilir. Qoşulma alınmasa, növbəti ölkə sınanılır (ardıcıl maksimum 3 cəhd; hər sınanan ölkə istifadə olunmuş kimi qeyd edilir).
+3. Ölkə sırası: əvvəlcə bu gün istifadə olunmamış və işləməyən kimi qeyd edilməmiş ölkələr (siyahı sırası ilə), ən sonda isə əvvəl işləməyən kimi yadda saxlanılan ölkələr (ən son uğursuz olan lap sonda). İlk uyğun ölkə seçilir. Qoşulma alınmasa, həmin ölkə işləməyən kimi yadda saxlanılır və növbəti ölkə sınanılır (ardıcıl maksimum 3 cəhd; hər sınanan ölkə istifadə olunmuş kimi qeyd edilir).
 4. OpenCode yenidən başladılır (yol əvvəlki prosesdən götürülür və `state.json`-da `opencode_exe` kimi yadda saxlanılır), servis və **eyni session** gözlənilir (maksimum ~90 saniyə).
-5. Session sakitləşdikdən sonra `POST /api/session/<sid>/prompt {"text":"continue"}` göndərilir (3 cəhd; 400/404-də dayanır).
+5. Session sakitləşdikdən sonra `POST /api/session/<sid>/prompt {"text":"continue"}` göndərilir (3 cəhd; 400/404-də dayanır). Bu ölkə və `continue` vaxtı qeyd edilir; növbəti limit 20 saniyə içində gəlsə, ölkə işləməyən sayılır (`bad`-a yazılır), gec gəlsə işləyən sayılıb `bad`-dan çıxarılır.
 6. Yeni OpenCode servisinə izləmə avtomatik qoşulur.
 
 ---
@@ -87,7 +89,7 @@ Portable versiya autostart və Uninstall qeydləri yazmır. SparkProxy VPN əvv�
 
 | Nə | Yer |
 | --- | --- |
-| Gündəlik istifadə olunmuş ölkələr | `%LOCALAPPDATA%\OpenCode-SparkProxy\state.json` |
+| Gündəlik istifadə olunmuş ölkələr | `%LOCALAPPDATA%\OpenCode-SparkProxy\state.json` (`used`; işləməyənlər `bad` — gün dəyişəndə silinmir) |
 | Log | `%LOCALAPPDATA%\OpenCode-SparkProxy\watcher.log` (2 MB-da `watcher.log.1`-ə rotasiya) |
 | Quraşdırılmış tətbiq | `%LOCALAPPDATA%\Programs\OpenCode-SparkProxy\opencode-sparkproxy.exe` |
 | Autostart | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenCodeSparkProxy` |
@@ -102,6 +104,7 @@ Portable versiya autostart və Uninstall qeydləri yazmır. SparkProxy VPN əvv�
 opencode-sparkproxy [--autostart] [--console]     # tray tətbiqi
 opencode-sparkproxy --status                      # JSON vəziyyət
 opencode-sparkproxy --disconnect                  # VPN-i ayır
+opencode-sparkproxy --forget-bad                  # İşləməyən ölkələr yaddaşını təmizlə
 opencode-sparkproxy --spark-select <CODE>         # SparkProxy-də ölkə seç (test)
 opencode-sparkproxy --test-limit <ses_...> --exit-after-test [--allow-multi]
 opencode-sparkproxy --uninstall [--silent]
