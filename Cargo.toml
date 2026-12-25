@@ -1,0 +1,17 @@
+[workspace]
+members = ["crates/app", "crates/setup"]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["Amin İsmayılov <a1000.ism@gmail.com>"]
+repository = "https://github.com/Amin2414/opencode-sparkproxy"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,21 @@
+[package]
+name = "opencode-sparkproxy-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Per-user installer for OpenCode-SparkProxy (tray app + SparkProxy VPN)"
+build = "build.rs"
+
+[[bin]]
+name = "opencode-sparkproxy-setup"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+] }
