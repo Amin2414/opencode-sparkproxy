@@ -213,11 +213,6 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
-/// Converts e.g. 5587.5 to a localised number with one decimal for logs.
-pub fn fmt1(v: f64) -> String {
-    format!("{:.1}", v)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

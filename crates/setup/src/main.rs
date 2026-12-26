@@ -10,8 +10,9 @@
 //! The installer extracts everything to a temp folder, silently installs /
 //! updates SparkProxy VPN from the bundled official installer (may show a UAC
 //! prompt), copies the tray app to `%LOCALAPPDATA%\Programs\OpenCode-SparkProxy`,
-//! writes the HKCU autostart + uninstall registry entries and starts the tray
-//! app. No administrator rights are needed for our own files.
+//! writes the HKCU autostart + uninstall registry entries, creates Desktop and
+//! Start Menu shortcuts, and starts the tray app. No administrator rights are
+//! needed for our own files.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -42,6 +43,7 @@ const RUN_VALUE: &str = "OpenCodeSparkProxy";
 const UNINSTALL_KEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OpenCode-SparkProxy";
 const APP_EXE_NAME: &str = "opencode-sparkproxy.exe";
+const BRAND: &str = "M2026201206 · M656a2";
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -70,7 +72,7 @@ fn spark_dir() -> PathBuf {
 
 fn msg(text: &str, error: bool) {
     let wtext = wide(text);
-    let wtitle = wide("OpenCode-SparkProxy Setup");
+    let wtitle = wide(&format!("OpenCode-SparkProxy Setup — {}", BRAND));
     unsafe {
         let _ = MessageBoxW(
             None,
@@ -241,6 +243,48 @@ fn copy_with_retry(src: &Path, dst: &Path) -> Result<(), String> {
     Err(last)
 }
 
+/// Creates `OpenCode-SparkProxy.lnk` on the Desktop and in the Start Menu
+/// Programs folder. Paths are passed through environment variables so no
+/// quoting/escaping issues arise; the app exe points at the installed copy.
+fn create_shortcuts(exe_path: &Path, working_dir: &Path) -> bool {
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$ws = New-Object -ComObject WScript.Shell
+$target = $env:OCSP_TARGET
+$dir = $env:OCSP_DIR
+$desktop = Join-Path ([Environment]::GetFolderPath('Desktop')) 'OpenCode-SparkProxy.lnk'
+$programs = Join-Path ([Environment]::GetFolderPath('Programs')) 'OpenCode-SparkProxy.lnk'
+foreach ($lnk in @($desktop, $programs)) {
+    $sc = $ws.CreateShortcut($lnk)
+    $sc.TargetPath = $target
+    $sc.WorkingDirectory = $dir
+    $sc.IconLocation = "$target,0"
+    $sc.Description = 'OpenCode-SparkProxy (M2026201206 / M656a2)'
+    $sc.Save()
+}
+exit 0
+"#;
+    let ok = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .env("OCSP_TARGET", exe_path)
+        .env("OCSP_DIR", working_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    ok
+}
+
 fn cleanup(dir: &Path) {
     for _ in 0..5 {
         if fs::remove_dir_all(dir).is_ok() {
@@ -363,6 +407,9 @@ SparkProxy-ni əl ilə quraşdırın."
     let size_kb = ((dst.metadata().map(|m| m.len()).unwrap_or(0)) / 1024) as u32;
     let _ = reg_dword(UNINSTALL_KEY, "EstimatedSize", size_kb);
 
+    // 3b) Desktop + Start Menu shortcuts (best effort; reported in summary).
+    let shortcuts_ok = create_shortcuts(&dst, &dir);
+
     // 4) Start the tray app now (autostart will also start it at logon).
     let launched = Command::new(&dst)
         .arg("--autostart")
@@ -378,21 +425,29 @@ SparkProxy-ni əl ilə quraşdırın."
     if !run_ok {
         return Err("Avtomatik başlatma (HKCU Run) yazılmadı.".into());
     }
+    let shortcut_note = if shortcuts_ok {
+        "Qısayollar: Masaüstü «OpenCode-SparkProxy» + Başlat menyusu «OpenCode-SparkProxy» yaradıldı."
+    } else {
+        "Qısayollar yaradılmadı (Masaüstü / Başlat menyusu) — əl ilə yaradıla bilər."
+    };
     Ok(format!(
-        "OpenCode-SparkProxy {} quraşdırıldı.\n\n\
+        "OpenCode-SparkProxy {} quraşdırıldı.\n{}\n\n\
 Tray tətbiqi: {}\n{}\n\
 Avtomatik başlatma: aktiv (Windows açılanda işə düşür)\n\
+{}\n\
 Tray ikonu: {}\n\n\
 {}{}\n\n\
 Qeyd: «continue» göndərmək üçün OpenCode-da ən azı bir söhbət açıq olmalıdır. \
 OpenCode bağlananda SparkProxy VPN tapşırıqları və OpenCode-SparkProxy sonlandırılır.",
         version,
+        BRAND,
         exe_path,
         if uninst_ok {
             "Proqramlar siyahısına əlavə edildi (Silinməsi: «OpenCode-SparkProxy» və ya exe --uninstall)."
         } else {
             "Proqramlar siyahısı qeydləri qismən yazıldı."
         },
+        shortcut_note,
         if launched {
             "Tray tətbiqi işə salındı."
         } else {

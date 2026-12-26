@@ -1,24 +1,28 @@
-//! OpenCode-SparkProxy tray app entry point and CLI helpers.
+//! OpenCode-SparkProxy tray + GUI app entry point and CLI helpers.
 //!
 //! Usage:
-//!   opencode-sparkproxy [--autostart] [--console]   (tray app, default)
+//!   opencode-sparkproxy [--autostart] [--console]   (tray + GUI, default)
 //!   opencode-sparkproxy --status
+//!   opencode-sparkproxy --watch
 //!   opencode-sparkproxy --disconnect
-//!   opencode-sparkproxy --spark-select <CODE>
+//!   opencode-sparkproxy --spark-connect <CODE> [--hold <sec>]
+//!   opencode-sparkproxy --check-update
 //!   opencode-sparkproxy --test-limit <ses_...> --exit-after-test [--allow-multi]
 //!   opencode-sparkproxy --uninstall [--silent]
 //!   opencode-sparkproxy --version
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 
 mod countries;
 mod engine;
+mod gui;
 mod http;
 mod log;
 mod opencode;
 mod spark;
 mod state;
 mod tray;
+mod updater;
 mod util;
 mod win;
 
@@ -26,13 +30,16 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::Threading::CreateMutexW;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const BRAND: &str = "M2026201206 · M656a2";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE: &str = "OpenCodeSparkProxy";
@@ -46,17 +53,21 @@ fn attach_console() {
 
 fn print_help() {
     println!(
-        "OpenCode-SparkProxy {}\n\n\
-İstifadə:\n  \
-opencode-sparkproxy [--autostart] [--console]   Tray tətbiqi (default)\n  \
-opencode-sparkproxy --status                     Vəziyyəti göstər (JSON)\n  \
-opencode-sparkproxy --disconnect                 SparkProxy VPN-i ayır\n  \
-opencode-sparkproxy --forget-bad                 İşləməyən ölkələr yaddaşını təmizlə\n  \
-opencode-sparkproxy --spark-select <CODE>        SparkProxy-də ölkə seç (test)\n  \
-opencode-sparkproxy --test-limit <ses_...> --exit-after-test [--allow-multi]\n  \
-opencode-sparkproxy --uninstall [--silent]       Tətbiqi sil\n  \
-opencode-sparkproxy --version",
-        VERSION
+        "OpenCode-SparkProxy {} — {}\n\n\
+Tray və GUI tətbiqi (default / --autostart):\n  \
+  opencode-sparkproxy [--autostart] [--console]\n\n\
+CLI:\n  \
+  opencode-sparkproxy --status                     Vəziyyət və aşkarlama diaqnostikası (JSON)\n  \
+  opencode-sparkproxy --watch                      Canlı OpenCode/SparkProxy aşkarlanması\n  \
+  opencode-sparkproxy --disconnect                 SparkProxy VPN-i ayır\n  \
+  opencode-sparkproxy --forget-bad                 İşləməyən ölkələr yaddaşını təmizlə\n  \
+  opencode-sparkproxy --spark-connect <CODE> [--hold <san>]\n                                                   \
+VPN-i birbaşa ölkəyə qoş (test; default 30 san)\n  \
+  opencode-sparkproxy --check-update               GitHub yeniləməsini yoxla və quraşdır\n  \
+  opencode-sparkproxy --test-limit <ses_...> --exit-after-test [--allow-multi]\n  \
+  opencode-sparkproxy --uninstall [--silent]       Tətbiqi sil\n  \
+  opencode-sparkproxy --version",
+        VERSION, BRAND
     );
 }
 
@@ -70,14 +81,32 @@ fn cmd_status() {
     let st = spark::spark_status();
     let used = state::used_list();
     let bad = state::bad_list();
+    let oc_diag = opencode::diagnostics();
+    let oc_procs: Vec<serde_json::Value> = opencode::all_opencode_pids()
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "pid": p.pid,
+                "ppid": p.ppid,
+                "name": p.name,
+                "exe": win::process_image_path(p.pid),
+            })
+        })
+        .collect();
     let j = serde_json::json!({
         "version": VERSION,
+        "brand": BRAND,
         "opencode_running": !desks.is_empty(),
         "opencode_pids": desks,
+        "opencode_processes": oc_procs,
+        "opencode_windows": opencode::opencode_window_pids(),
+        "opencode_exe": opencode::find_opencode_exe(),
         "service_found": svc.is_some(),
         "service_port": svc.as_ref().map(|s| s.port),
+        "service_pid": svc.as_ref().map(|s| s.pid),
         "spark_connected": st.connected,
         "spark_adapter_up": st.adapter_up,
+        "spark_managed": st.managed,
         "spark_country": st.conn_key,
         "spark_selected": st.selected,
         "used_today": used,
@@ -85,37 +114,51 @@ fn cmd_status() {
         "bad_countries": bad,
         "bad_count": bad.len(),
         "total_countries": countries::COUNTRIES.len(),
+        "diagnostics": oc_diag,
         "state_file": util::state_file().display().to_string(),
         "log_file": util::log_file().display().to_string(),
     });
     println!("{}", serde_json::to_string_pretty(&j).unwrap_or_default());
 }
 
-fn cmd_spark_select(code: &str) -> i32 {
+fn cmd_watch() -> i32 {
+    println!(
+        "OpenCode-SparkProxy {} — {} — izləmə diaqnostikası (2 saniyədən bir, çıxmaq üçün Ctrl+C)",
+        VERSION, BRAND
+    );
+    loop {
+        let diag = opencode::diagnostics();
+        let line = format!("[{}] {}", util::local_stamp(), diag.join("\n         "));
+        log::info!("{}", line);
+        println!("{}", line);
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn cmd_spark_connect(code: &str, hold_secs: u64) -> i32 {
     let Some(country) = spark::find_country(code) else {
         eprintln!("Naməlum ölkə kodu: {}", code);
         return 2;
     };
-    match spark::SparkUi::enter() {
-        Ok(mut ui) => {
-            let ok = ui.select_country(country, &|| false);
-            println!(
-                "{} [{}] seçimi: {}",
-                country.name,
-                country.code,
-                if ok { "OK" } else { "ALINMADI" }
-            );
-            drop(ui);
-            if ok {
-                0
-            } else {
-                1
-            }
-        }
-        Err(e) => {
-            eprintln!("SparkUI açılmadı: {}", e);
-            1
-        }
+    let (ok, _) = spark::connect_or_switch(country, &|| false);
+    if !ok {
+        println!("{} [{}] qoşulma: ALINMADI", country.name, country.code);
+        return 1;
+    }
+    println!(
+        "{} [{}] qoşuldu. {} saniyə saxlanılır (dayandırmaq VPN-i ayırar).",
+        country.name, country.code, hold_secs
+    );
+    let deadline = Instant::now() + Duration::from_secs(hold_secs);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(250));
+    }
+    let dc = spark::disconnect(&|| false);
+    println!("VPN ayrıldı: {}", if dc { "bəli" } else { "xeyr" });
+    if dc {
+        0
+    } else {
+        1
     }
 }
 
@@ -138,6 +181,66 @@ fn cmd_forget_bad() -> i32 {
     0
 }
 
+fn cmd_check_update() -> i32 {
+    match updater::fetch_latest() {
+        Ok(info) if info.newer => {
+            println!(
+                "Yeni versiya tapıldı: v{} (cari v{})",
+                info.latest, info.current
+            );
+            let shared = engine::SharedUi::new();
+            match updater::install_update(&info, &shared) {
+                Ok(()) => {
+                    println!(
+                        "Quraşdırıcı işə salındı: v{} — quraşdırma tamamlananda tətbiq yenilənəcək.",
+                        info.latest
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("Yeniləmə alınmadı: {}", e);
+                    1
+                }
+            }
+        }
+        Ok(info) => {
+            println!("Ən son versiya: v{} (yeniləmə yoxdur).", info.latest);
+            0
+        }
+        Err(e) => {
+            eprintln!("Yeniləmə yoxlanmadı: {}", e);
+            1
+        }
+    }
+}
+
+fn remove_shortcuts() -> bool {
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$desktop = Join-Path ([Environment]::GetFolderPath('Desktop')) 'OpenCode-SparkProxy.lnk'
+$programs = Join-Path ([Environment]::GetFolderPath('Programs')) 'OpenCode-SparkProxy.lnk'
+Remove-Item -LiteralPath $desktop -Force
+Remove-Item -LiteralPath $programs -Force
+exit 0
+"#;
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn cmd_uninstall(silent: bool) -> i32 {
     // Stop any other running tray instance first so the files are not locked
     // and it cannot recreate the data folder.
@@ -154,17 +257,18 @@ fn cmd_uninstall(silent: bool) -> i32 {
         if !still {
             break;
         }
-        thread::sleep(std::time::Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(100));
     }
     let run_removed = win::reg_delete_value(RUN_KEY, RUN_VALUE);
     let uninst_removed = win::reg_delete_tree(UNINSTALL_KEY);
+    let shortcuts_removed = remove_shortcuts();
     let data = util::data_dir();
     let data_removed = if data.exists() {
         match std::fs::remove_dir_all(&data) {
             Ok(_) => true,
             Err(_) => {
                 // files may still be held by a running instance; try later
-                thread::sleep(std::time::Duration::from_millis(600));
+                thread::sleep(Duration::from_millis(600));
                 std::fs::remove_dir_all(&data).is_ok()
             }
         }
@@ -199,15 +303,15 @@ fn cmd_uninstall(silent: bool) -> i32 {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
             scheduled = true;
         }
     }
     if !silent {
         println!(
-            "Run dəyəri silindi: {} | Uninstall açarı silindi: {} | Məlumat qovluğu silindi: {} | Proqram qovluğu növbəyə qoyuldu: {}",
-            run_removed, uninst_removed, data_removed, scheduled
+            "Run dəyəri silindi: {} | Uninstall açarı silindi: {} | Qısayollar silindi: {} | Məlumat qovluğu silindi: {} | Proqram qovluğu növbəyə qoyuldu: {}",
+            run_removed, uninst_removed, shortcuts_removed, data_removed, scheduled
         );
     }
     0
@@ -244,7 +348,7 @@ fn main() {
 
     if has("--version") || has("-V") {
         attach_console();
-        println!("OpenCode-SparkProxy {}", VERSION);
+        println!("OpenCode-SparkProxy {} — {}", VERSION, BRAND);
         return;
     }
     if has("--help") || has("-h") || has("/?") {
@@ -258,6 +362,11 @@ fn main() {
         cmd_status();
         return;
     }
+    if has("--watch") {
+        attach_console();
+        log::init(true);
+        std::process::exit(cmd_watch());
+    }
     if has("--disconnect") {
         attach_console();
         log::init(false);
@@ -268,10 +377,18 @@ fn main() {
         log::init(false);
         std::process::exit(cmd_forget_bad());
     }
-    if let Some(code) = value_of("--spark-select") {
+    if has("--check-update") {
         attach_console();
         log::init(true);
-        std::process::exit(cmd_spark_select(&code));
+        std::process::exit(cmd_check_update());
+    }
+    if let Some(code) = value_of("--spark-connect").or_else(|| value_of("--spark-select")) {
+        attach_console();
+        log::init(true);
+        let hold = value_of("--hold")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30);
+        std::process::exit(cmd_spark_connect(&code, hold));
     }
     if has("--uninstall") {
         attach_console();
@@ -296,7 +413,8 @@ fn main() {
         std::process::exit(code);
     }
 
-    // Tray mode (default / --autostart).
+    // Tray + GUI mode (default / --autostart). When started manually (not via
+    // autostart) the main window opens right away.
     let console = has("--console");
     log::init(console);
     let _mutex = match acquire_single_instance() {
@@ -306,13 +424,13 @@ fn main() {
             return;
         }
     };
-    log::info!("=== OpenCode-SparkProxy {} başladı ===", VERSION);
+    log::info!("=== OpenCode-SparkProxy {} ({}) başladı ===", VERSION, BRAND);
     let shared = engine::SharedUi::new();
     let sh_engine = shared.clone();
     let handle = thread::spawn(move || {
         engine::run_engine(sh_engine, engine::EngineOptions::default())
     });
-    let tray_code = tray::run_tray(shared.clone());
+    let tray_code = tray::run_tray(shared.clone(), !has("--autostart"));
     if !shared.engine_done.load(Ordering::SeqCst) {
         shared.exit_requested.store(true, Ordering::SeqCst);
     }

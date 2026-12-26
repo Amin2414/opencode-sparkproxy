@@ -1,31 +1,43 @@
-//! SparkProxy VPN control.
+//! SparkProxy VPN control through the local tunnel control port.
 //!
-//! The SparkProxy GUI is a Flutter application without a usable CLI/UIA
-//! surface. We drive its window with synthetic *pen* input
-//! (`InjectSyntheticPointerInput`), which clicks work even while the window is
-//! an almost invisible topmost tool window. To avoid hijacking the user's
-//! mouse, every tap immediately "parks" the synthetic pen back at the cursor
-//! position and restores the cursor, so the cursor only flickers to the click
-//! point for ~100 ms per tap instead of being dragged around.
+//! SparkProxy's desktop app owns its tunnel through a persistent control
+//! connection and immediately fights any external `start` (it re-selects its
+//! saved country). We therefore take over the tunnel completely:
+//!
+//!   1. stop `SparkProxy.exe` / `spark-agent.exe` (not the tunnel service),
+//!   2. open our own persistent TCP connection to the loopback control port
+//!      (`HKLM\Software\SparkProxy Tunnel\ControlPort`, default 49672),
+//!   3. send `{"op":"hello"}` then
+//!      `{"op":"start","token":<device token>,"country":"XX"}` and wait for
+//!      `{"event":"ready"}`,
+//!   4. keep that connection open while the VPN is in use (closing it stops
+//!      the tunnel), and to switch country open a new connection first, wait
+//!      for `ready`, then close the old one (the service only stops the
+//!      runner that is still current).
+//!
+//! The device token is read from SparkProxy's DPAPI-protected
+//! `flutter_secure_storage.dat` and is never logged or written anywhere.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::UI::Controls::{
-    CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
-    POINTER_FEEDBACK_NONE, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+use windows::Win32::Foundation::{LocalFree, HLOCAL, ERROR_SUCCESS};
+use windows::Win32::System::Registry::HKEY;
+use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_LOCAL_MACHINE, KEY_READ,
 };
-use windows::Win32::UI::Input::Pointer::{
-    InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    PT_PEN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+use windows::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, StartServiceW, SC_MANAGER_CONNECT,
+    SERVICE_START,
 };
 
 use crate::countries::{Country, COUNTRIES};
@@ -34,33 +46,20 @@ use crate::log;
 use crate::util;
 use crate::win;
 
-const WINDOW_CLASS: &str = "FLUTTER_RUNNER_WIN32_WINDOW";
-const WIN_X: i32 = 12;
-const WIN_Y: i32 = 12;
-const WIN_W_BASE: f64 = 525.0;
-
-// Coordinates relative to the window rect at 100% scale (525x875 window).
-const FIELD_XY: (f64, f64) = (250.0, 300.0);
-const BUTTON_XY: (f64, f64) = (262.0, 477.0);
-const THUMB_X: f64 = 452.0;
-const ROW_H: f64 = 47.5;
-const ROW0_CY: f64 = 373.0;
-const VIEW_TOP: f64 = 345.0;
-const VIEW_BOTTOM: f64 = 745.0;
-const E_MAX: f64 = 5587.5;
-const THUMB_TRAVEL: f64 = 337.0;
-
-fn scale_factor() -> f64 {
-    E_MAX / THUMB_TRAVEL
-}
+const DEFAULT_CONTROL_PORT: u16 = 49672;
+/// Desktop / helper processes that own or fight the tunnel. The Windows
+/// service (`spark-tunnel.exe`) is intentionally NOT in this list for takeover.
+const APP_PROCS: &[&str] = &["SparkProxy.exe", "spark-agent.exe"];
+/// User-mode SparkProxy VPN tasks ended when OpenCode ends / the app exits.
+/// The `SparkProxyTunnel` Windows service (`spark-tunnel.exe`) is intentionally
+/// left running so the next run can take over the tunnel again; only a
+/// user-owned `spark-tunnel.exe` (from `%LOCALAPPDATA%\Programs\SparkProxy`)
+/// is ended as well.
+pub const ALL_PROCS: &[&str] = &["SparkProxy.exe", "spark-agent.exe", "spark-client.exe"];
 
 // ------------------------------------------------------------------ paths/state
 pub fn spark_dir() -> PathBuf {
     util::localappdata().join("Programs").join("SparkProxy")
-}
-
-pub fn spark_exe() -> PathBuf {
-    spark_dir().join("SparkProxy.exe")
 }
 
 pub fn settings_path() -> PathBuf {
@@ -106,33 +105,50 @@ pub fn read_settings() -> Result<Value, String> {
 pub struct SparkStatus {
     pub selected: String,
     pub conn_key: String,
-    pub conn_session: String,
     pub adapter_up: bool,
     pub connected: bool,
+    /// True when the tunnel was started (and is kept alive) by this process.
+    pub managed: bool,
 }
 
 pub fn spark_status() -> SparkStatus {
     let adapter_up = win::tunnel_adapter_up();
+    let managed_country = {
+        let g = TUNNEL.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_ref() {
+            Some(t) if t.alive.load(Ordering::SeqCst) && adapter_up => Some(t.country.clone()),
+            _ => None,
+        }
+    };
+    if let Some(c) = managed_country {
+        return SparkStatus {
+            selected: c.clone(),
+            conn_key: c,
+            adapter_up: true,
+            connected: true,
+            managed: true,
+        };
+    }
     match read_settings() {
         Ok(st) => {
             let selected = clean_key(st.get("selected_location_key"));
-            let conn_key = clean_key(st.get("connection_location_key"));
-            let conn_session = st
-                .get("connection_session")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let connected = adapter_up && !conn_key.is_empty() && !conn_session.is_empty();
+            let raw_conn = clean_key(st.get("connection_location_key"));
+            let conn_key = if raw_conn.is_empty() {
+                selected.clone()
+            } else {
+                raw_conn
+            };
             SparkStatus {
                 selected,
                 conn_key,
-                conn_session,
                 adapter_up,
-                connected,
+                connected: adapter_up,
+                managed: false,
             }
         }
         Err(_) => SparkStatus {
             adapter_up,
+            connected: adapter_up,
             ..Default::default()
         },
     }
@@ -155,522 +171,105 @@ pub fn egress_info(timeout: Duration) -> Option<Value> {
     }
 }
 
-// ------------------------------------------------------------------ window discovery
-fn find_window() -> Option<HWND> {
-    let wins = win::enum_windows_class_title(WINDOW_CLASS, "sparkproxy");
-    if wins.is_empty() {
-        return None;
+// ------------------------------------------------------------------ control port / token
+fn control_port() -> u16 {
+    let sub = util::wide("Software\\SparkProxy Tunnel");
+    let name = util::wide("ControlPort");
+    let mut hkey = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(sub.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != ERROR_SUCCESS
+        {
+            return DEFAULT_CONTROL_PORT;
+        }
+        let mut port: u32 = 0;
+        let mut size: u32 = 4;
+        let rc = RegQueryValueExW(
+            hkey,
+            PCWSTR(name.as_ptr()),
+            None,
+            None,
+            Some(&mut port as *mut u32 as *mut u8),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(hkey);
+        if rc == ERROR_SUCCESS && port >= 1024 && port <= 65535 {
+            port as u16
+        } else {
+            DEFAULT_CONTROL_PORT
+        }
     }
-    let procs = win::list_processes();
-    let is_spark = |pid: u32| -> bool {
-        procs
-            .iter()
-            .any(|p| p.pid == pid && p.name.eq_ignore_ascii_case("SparkProxy.exe"))
+}
+
+fn token_file() -> PathBuf {
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
+        .join("com.sparkproxy")
+        .join("SparkProxy")
+        .join("flutter_secure_storage.dat")
+}
+
+fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.is_empty() {
+        return Err("boş məlumat".into());
+    }
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr() as *mut u8,
     };
-    for &h in &wins {
-        if is_spark(win::window_pid(h)) {
-            return Some(h);
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptUnprotectData(&input, None, None, None, None, 0, &mut out)
+            .map_err(|e| format!("DPAPI: {}", e))?;
+        if out.pbData.is_null() || out.cbData == 0 {
+            let _ = LocalFree(HLOCAL(out.pbData as *mut std::ffi::c_void));
+            return Err("DPAPI boş nəticə".into());
         }
-    }
-    wins.first().copied()
-}
-
-fn ensure_window() -> Result<HWND, String> {
-    if let Some(h) = find_window() {
-        return Ok(h);
-    }
-    let exe = spark_exe();
-    if !exe.is_file() {
-        return Err(format!("SparkProxy.exe tapılmadı: {}", exe.display()));
-    }
-    log::info!("SparkProxy.exe işləmir; başladılır");
-    let mut cmd = Command::new(&exe);
-    cmd.current_dir(spark_dir());
-    cmd.spawn().map_err(|e| format!("SparkProxy.exe başladılmadı: {}", e))?;
-    let deadline = Instant::now() + Duration::from_secs(25);
-    while Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(500));
-        if let Some(h) = find_window() {
-            thread::sleep(Duration::from_millis(1500));
-            return Ok(h);
-        }
-    }
-    Err("SparkProxy pəncərəsi tapılmadı (başlamadı)".into())
-}
-
-// ------------------------------------------------------------------ pen injection
-const PF_INRANGE: u32 = 0x0000_0002;
-const PF_INCONTACT: u32 = 0x0000_0004;
-const PF_PRIMARY: u32 = 0x0000_2000;
-const PF_CONFIDENCE: u32 = 0x0000_4000;
-const PF_DOWN: u32 = 0x0001_0000;
-const PF_UPDATE: u32 = 0x0002_0000;
-const PF_UP: u32 = 0x0004_0000;
-
-struct PenInjector {
-    dev: HSYNTHETICPOINTERDEVICE,
-    frame: u32,
-    park: (i32, i32),
-}
-
-impl PenInjector {
-    fn new() -> Result<Self, String> {
-        let dev = unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE) }
-            .map_err(|e| format!("CreateSyntheticPointerDevice: {}", e))?;
-        Ok(PenInjector {
-            dev,
-            frame: 0,
-            park: win::cursor_pos(),
-        })
-    }
-
-    fn send(&mut self, x: i32, y: i32, flags: u32, contact: bool) -> bool {
-        self.frame = self.frame.wrapping_add(1).max(1);
-        let mut pen = POINTER_PEN_INFO::default();
-        pen.pointerInfo = POINTER_INFO {
-            pointerType: PT_PEN,
-            pointerId: 0,
-            frameId: self.frame,
-            pointerFlags: POINTER_FLAGS(flags),
-            ptPixelLocation: POINT { x, y },
-            ptHimetricLocation: POINT { x, y },
-            ptPixelLocationRaw: POINT { x, y },
-            ptHimetricLocationRaw: POINT { x, y },
-            ..Default::default()
-        };
-        pen.penFlags = 0;
-        pen.penMask = if contact { 2 } else { 0 };
-        pen.pressure = if contact { 200 } else { 0 };
-        let ti = POINTER_TYPE_INFO {
-            r#type: PT_PEN,
-            Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen },
-        };
-        unsafe { InjectSyntheticPointerInput(self.dev, &[ti]).is_ok() }
-    }
-
-    fn park_pen(&mut self) {
-        let (px, py) = self.park;
-        self.send(px, py, PF_INRANGE | PF_PRIMARY | PF_CONFIDENCE | PF_UPDATE, false);
-        thread::sleep(Duration::from_millis(25));
-        self.send(px, py, 0, false);
-        thread::sleep(Duration::from_millis(25));
-        win::set_cursor_pos(px, py);
-    }
-
-    /// Taps at screen (x, y), then rests the pen at the cursor position.
-    fn tap(&mut self, x: i32, y: i32, wait_ms: u64) {
-        self.park = win::cursor_pos();
-        self.send(x, y, PF_INRANGE | PF_INCONTACT | PF_PRIMARY | PF_CONFIDENCE | PF_DOWN, true);
-        thread::sleep(Duration::from_millis(65));
-        self.send(x, y, PF_INRANGE | PF_PRIMARY | PF_CONFIDENCE | PF_UP, false);
-        thread::sleep(Duration::from_millis(110));
-        self.park_pen();
-        thread::sleep(Duration::from_millis(wait_ms));
-    }
-
-    /// Presses at (x, y0), drags vertically to (x, y1) and releases.
-    fn drag(&mut self, x: i32, y0: i32, y1: i32) {
-        self.park = win::cursor_pos();
-        self.send(x, y0, PF_INRANGE | PF_INCONTACT | PF_PRIMARY | PF_CONFIDENCE | PF_DOWN, true);
-        thread::sleep(Duration::from_millis(110));
-        let steps = 14;
-        for i in 1..=steps {
-            let t = i as f64 / steps as f64;
-            let y = (y0 as f64 + (y1 - y0) as f64 * t).round() as i32;
-            self.send(x, y, PF_INRANGE | PF_INCONTACT | PF_PRIMARY | PF_CONFIDENCE | PF_UPDATE, true);
-            thread::sleep(Duration::from_millis(22));
-        }
-        thread::sleep(Duration::from_millis(100));
-        self.send(x, y1, PF_INRANGE | PF_PRIMARY | PF_CONFIDENCE | PF_UP, false);
-        thread::sleep(Duration::from_millis(110));
-        self.park_pen();
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(HLOCAL(out.pbData as *mut std::ffi::c_void));
+        Ok(v)
     }
 }
 
-impl Drop for PenInjector {
-    fn drop(&mut self) {
-        unsafe {
-            DestroySyntheticPointerDevice(self.dev);
-        }
-    }
-}
-
-// ------------------------------------------------------------------ UI session
-#[derive(Clone, Copy)]
-struct Orig {
-    visible: bool,
-    iconic: bool,
-    rect: (i32, i32, i32, i32),
-    exstyle: i32,
-}
-
-pub struct SparkUi {
-    hwnd: HWND,
-    orig: Orig,
-    pen: Option<PenInjector>,
-    saved_cursor: (i32, i32),
-}
-
-impl SparkUi {
-    pub fn enter() -> Result<SparkUi, String> {
-        let hwnd = ensure_window()?;
-        let orig = Orig {
-            visible: win::window_is_visible(hwnd),
-            iconic: win::window_is_iconic(hwnd),
-            rect: win::window_rect(hwnd),
-            exstyle: win::window_exstyle(hwnd),
-        };
-        let saved_cursor = win::cursor_pos();
-        let user_visible = orig.visible && !orig.iconic;
-        let alpha: u8 = if user_visible { 255 } else { 1 };
-        if !user_visible {
-            let ex = orig.exstyle & !(WS_EX_APPWINDOW.0 as i32) | (WS_EX_LAYERED.0 as i32) | (WS_EX_TOOLWINDOW.0 as i32);
-            win::window_set_exstyle(hwnd, ex);
-        }
-        win::show_normal(hwnd);
-        thread::sleep(Duration::from_millis(350));
-        let ex = win::window_exstyle(hwnd);
-        if ex & (WS_EX_LAYERED.0 as i32) == 0 {
-            win::window_set_exstyle(hwnd, ex | WS_EX_LAYERED.0 as i32);
-        }
-        win::make_topmost(hwnd, WIN_X, WIN_Y);
-        win::set_layered_alpha(hwnd, alpha);
-        thread::sleep(Duration::from_millis(600));
-        let pen = PenInjector::new().map_err(|e| {
-            // restore before bailing out
-            win::window_set_exstyle(hwnd, orig.exstyle);
-            let _ = win::make_notopmost(hwnd, None, true);
-            if orig.visible && !orig.iconic {
-                win::move_no_zorder(hwnd, orig.rect.0, orig.rect.1);
-                win::set_layered_alpha(hwnd, 255);
-            } else if orig.iconic {
-                win::show_minimized(hwnd);
-            } else {
-                win::hide_window(hwnd);
-            }
+/// Reads SparkProxy's consumer device token (never logged).
+fn device_token() -> Result<String, String> {
+    let path = token_file();
+    let enc = fs::read(&path).map_err(|e| {
+        format!(
+            "SparkProxy token faylı oxunmadı ({}): {}",
+            path.display(),
             e
-        })?;
-        Ok(SparkUi {
-            hwnd,
-            orig,
-            pen: Some(pen),
-            saved_cursor,
-        })
-    }
-
-    fn rect(&self) -> (i32, i32, i32, i32) {
-        win::window_rect(self.hwnd)
-    }
-
-    fn scale(&self) -> f64 {
-        let (l, _, r, _) = self.rect();
-        let w = (r - l) as f64;
-        if w > 100.0 {
-            w / WIN_W_BASE
-        } else {
-            1.0
-        }
-    }
-
-    fn screen(&self, x: f64, y: f64) -> (i32, i32) {
-        let (l, t, _, _) = self.rect();
-        let s = self.scale();
-        (l + (x * s).round() as i32, t + (y * s).round() as i32)
-    }
-
-    fn tap(&mut self, x: i32, y: i32, wait_ms: u64) {
-        if let Some(p) = self.pen.as_mut() {
-            p.tap(x, y, wait_ms);
-        }
-    }
-
-    fn drag(&mut self, x: i32, y0: i32, y1: i32) {
-        if let Some(p) = self.pen.as_mut() {
-            p.drag(x, y0, y1);
-        }
-    }
-
-    pub fn click_xy(&mut self, x: i32, y: i32, wait_ms: u64) {
-        self.tap(x, y, wait_ms);
-    }
-
-    pub fn select_country(&mut self, country: &Country, cancel: &dyn Fn() -> bool) -> bool {
-        for attempt in 1..=4 {
-            if cancel() {
-                return false;
-            }
-            let (l, t, _, _) = self.rect();
-            let s = self.scale();
-            if attempt > 1 {
-                // Close a possibly open dropdown by tapping the title bar.
-                let (cx, cy) = (l + (200.0 * s).round() as i32, t + (20.0 * s).round() as i32);
-                self.tap(cx, cy, 450);
-            }
-            let (hx, hy) = self.screen(FIELD_XY.0, FIELD_XY.1);
-            self.tap(hx, hy, 1050);
-            let offset = (ROW_H * country.index as f64 - 115.0).clamp(0.0, E_MAX);
-            let y_row = (ROW0_CY + ROW_H * country.index as f64 - offset).clamp(VIEW_TOP + 22.0, VIEW_BOTTOM - 22.0);
-            let tx = l + (THUMB_X * s).round() as i32;
-            let y_thumb0 = t + (ROW0_CY * s).round() as i32;
-            let y_thumb = t + ((ROW0_CY + offset / scale_factor()) * s).round() as i32;
-            self.drag(tx, y_thumb0, y_thumb);
-            thread::sleep(Duration::from_millis(900));
-            let (rx, ry) = self.screen(FIELD_XY.0, y_row);
-            self.tap(rx, ry, 1000);
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut ok = false;
-            while Instant::now() < deadline {
-                if let Ok(st) = read_settings() {
-                    if clean_key(st.get("selected_location_key")) == country.code {
-                        ok = true;
-                        break;
-                    }
-                }
-                thread::sleep(Duration::from_millis(150));
-            }
-            if ok {
-                log::info!("seçildi: {} [{}] (cəhd {})", country.name, country.code, attempt);
-                return true;
-            }
-            log::warning!(
-                "seçim təsdiqlənmədi: {} [{}] (cəhd {})",
-                country.name,
-                country.code,
-                attempt
-            );
-        }
-        false
-    }
-
-    pub fn click_connect(&mut self) {
-        let (x, y) = self.screen(BUTTON_XY.0, BUTTON_XY.1);
-        self.tap(x, y, 500);
-    }
-
-    pub fn click_disconnect(&mut self) {
-        let (x, y) = self.screen(BUTTON_XY.0, BUTTON_XY.1);
-        self.tap(x, y, 500);
-    }
-
-    fn restore(&mut self) {
-        // Drop the pen first so it leaves hover range.
-        self.pen.take();
-        let h = self.hwnd;
-        let orig = self.orig;
-        win::window_set_exstyle(h, orig.exstyle);
-        if orig.visible && !orig.iconic {
-            win::make_notopmost(h, None, true);
-            win::set_layered_alpha(h, 255);
-            win::move_no_zorder(h, orig.rect.0, orig.rect.1);
-        } else if orig.iconic {
-            win::make_notopmost(h, None, true);
-            win::show_minimized(h);
-        } else {
-            win::make_notopmost(h, None, true);
-            win::hide_window(h);
-        }
-        win::set_cursor_pos(self.saved_cursor.0, self.saved_cursor.1);
-    }
+        )
+    })?;
+    let mut plain = dpapi_unprotect(&enc).map_err(|e| format!("SparkProxy tokeni açılmadı: {}", e))?;
+    let res = (|| -> Result<String, String> {
+        let v: Value = serde_json::from_slice(&plain)
+            .map_err(|e| format!("SparkProxy token faylı JSON deyil: {}", e))?;
+        v.get("consumer_device_token")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .ok_or_else(|| "consumer_device_token sahəsi yoxdur".to_string())
+    })();
+    plain.fill(0);
+    res
 }
 
-impl Drop for SparkUi {
-    fn drop(&mut self) {
-        self.restore();
-    }
-}
-
-// ------------------------------------------------------------------ high level ops
-fn wait_state(pred: &dyn Fn() -> bool, timeout: Duration, cancel: &dyn Fn() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if cancel() {
-            return false;
-        }
-        if pred() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(500));
-    }
-    false
-}
-
-fn wait_for_connection(
-    target: &Country,
-    prev_session: &str,
-    timeout: Duration,
-    cancel: &dyn Fn() -> bool,
-) -> bool {
-    let t0 = Instant::now();
-    let deadline = t0 + timeout;
-    let mut last_log = Instant::now() - Duration::from_secs(11);
-    while Instant::now() < deadline {
-        if cancel() {
-            return false;
-        }
-        let done = (|| -> bool {
-            let Ok(st) = read_settings() else { return false };
-            let ck = clean_key(st.get("connection_location_key"));
-            let sess = st.get("connection_session").and_then(|v| v.as_str()).unwrap_or("");
-            if ck != target.code || sess.is_empty() || sess == prev_session {
-                return false;
-            }
-            if !win::tunnel_adapter_up() {
-                return false;
-            }
-            egress_info(Duration::from_secs(4)).is_some()
-        })();
-        if done {
-            let st = read_settings().unwrap_or(Value::Null);
-            let info = egress_info(Duration::from_secs(4)).unwrap_or(Value::Null);
-            log::info!(
-                "qoşuldu: {} [{}] sessiya={} egress={} ({}/{}) {:.1}s",
-                target.name,
-                target.code,
-                st.get("connection_session").and_then(|v| v.as_str()).unwrap_or(""),
-                info.get("query").and_then(|v| v.as_str()).unwrap_or("?"),
-                info.get("countryCode").and_then(|v| v.as_str()).unwrap_or("?"),
-                info.get("country").and_then(|v| v.as_str()).unwrap_or("?"),
-                t0.elapsed().as_secs_f64()
-            );
-            return true;
-        }
-        if last_log.elapsed() > Duration::from_secs(10) {
-            last_log = Instant::now();
-            if let Ok(st) = read_settings() {
-                log::info!(
-                    "gözlənilir {}: selected={} conn={} adapter_up={} ({}s)",
-                    target.code,
-                    clean_key(st.get("selected_location_key")),
-                    clean_key(st.get("connection_location_key")),
-                    win::tunnel_adapter_up(),
-                    t0.elapsed().as_secs()
-                );
-            }
-        }
-        thread::sleep(Duration::from_millis(1200));
-    }
-    log::warning!(
-        "vaxt bitdi: {} [{}] {}s ərzində qoşulmadı",
-        target.name,
-        target.code,
-        timeout.as_secs()
-    );
-    false
-}
-
-/// Returns (success, switched_while_connected).
-pub fn connect_or_switch(target: &Country, cancel: &dyn Fn() -> bool) -> (bool, bool) {
-    let st0 = spark_status();
-    let was_connected = st0.connected;
-    let prev_session = st0.conn_session.clone();
-    log::info!(
-        "connect_or_switch: target={} [{}] was_connected={} prev_session={} selected={} conn={} adapter={}",
-        target.name,
-        target.code,
-        was_connected,
-        prev_session,
-        st0.selected,
-        st0.conn_key,
-        st0.adapter_up
-    );
-    if was_connected {
-        if st0.conn_key == target.code {
-            log::info!("artıq həmin ölkəyə qoşuludur; yenidən qoşulma gözlənilmir");
-            return (true, true);
-        }
-        let mut ui = match SparkUi::enter() {
-            Ok(u) => u,
-            Err(e) => {
-                log::error!("SparkUI açılmadı: {}", e);
-                return (false, true);
-            }
-        };
-        if !ui.select_country(target, cancel) {
-            return (false, true);
-        }
-        if wait_for_connection(target, &prev_session, Duration::from_secs(95), cancel) {
-            return (true, true);
-        }
-        if cancel() {
-            return (false, true);
-        }
-        let st = spark_status();
-        if st.connected && st.conn_key != target.code {
-            log::info!("avtomatik keçid baş vermədi; Disconnect + Connect sınanılır");
-            ui.click_disconnect();
-            thread::sleep(Duration::from_millis(1200));
-        }
-        if !win::tunnel_adapter_up() || !spark_status().connected {
-            ui.click_connect();
-        }
-        let ok = wait_for_connection(target, &prev_session, Duration::from_secs(70), cancel);
-        (ok, true)
-    } else {
-        let mut ui = match SparkUi::enter() {
-            Ok(u) => u,
-            Err(e) => {
-                log::error!("SparkUI açılmadı: {}", e);
-                return (false, false);
-            }
-        };
-        let st = spark_status();
-        if st.selected != target.code {
-            if !ui.select_country(target, cancel) {
-                return (false, false);
-            }
-        }
-        thread::sleep(Duration::from_millis(400));
-        if cancel() {
-            return (false, false);
-        }
-        ui.click_connect();
-        thread::sleep(Duration::from_millis(800));
-        let ok = wait_for_connection(target, &prev_session, Duration::from_secs(130), cancel);
-        (ok, false)
-    }
-}
-
-pub fn disconnect(cancel: &dyn Fn() -> bool) -> bool {
-    let st = spark_status();
-    if !st.connected {
-        log::info!("disconnect: artıq qoşulu deyil");
-        return true;
-    }
-    let mut ui = match SparkUi::enter() {
-        Ok(u) => u,
-        Err(e) => {
-            log::error!("SparkUI açılmadı: {}", e);
-            return false;
-        }
-    };
-    ui.click_disconnect();
-    let ok = wait_state(
-        &|| !spark_status().connected,
-        Duration::from_secs(20),
-        cancel,
-    );
-    log::info!("disconnect: {}", if ok { "ok" } else { "alınmadı" });
-    ok
-}
-
-/// Stops the SparkProxy tunnel Windows service (best effort; the service runs
-/// as LocalSystem, so this usually needs administrator rights).
-fn stop_tunnel_service() -> bool {
-    use windows::Win32::System::Services::{
-        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
-        SERVICE_CONTROL_STOP, SERVICE_STATUS, SERVICE_STOP,
-    };
+fn start_tunnel_service() -> bool {
     unsafe {
         let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
             return false;
         };
         let name = util::wide("SparkProxyTunnel");
         let ok = (|| -> bool {
-            let Ok(svc) = OpenServiceW(scm, PCWSTR(name.as_ptr()), SERVICE_STOP) else {
+            let Ok(svc) = OpenServiceW(scm, PCWSTR(name.as_ptr()), SERVICE_START) else {
                 return false;
             };
-            let mut status = SERVICE_STATUS::default();
-            let r = ControlService(svc, SERVICE_CONTROL_STOP, &mut status).is_ok();
+            let r = StartServiceW(svc, None).is_ok();
             let _ = CloseServiceHandle(svc);
             r
         })();
@@ -679,26 +278,315 @@ fn stop_tunnel_service() -> bool {
     }
 }
 
-/// Ends all SparkProxy VPN tasks: disconnects (if still connected), stops the
-/// tunnel service when permitted, terminates the GUI/helper/tunnel processes
-/// that belong to the current user and waits for the VPN adapter to go down.
-/// Returns the number of processes terminated.
-pub fn terminate_all() -> usize {
-    let _ = disconnect(&|| false);
-    let svc_stopped = stop_tunnel_service();
-    const NAMES: &[&str] = &[
-        "SparkProxy.exe",
-        "spark-agent.exe",
-        "spark-client.exe",
-        "spark-tunnel.exe",
-    ];
+fn control_port_reachable(port: u16, timeout: Duration) -> bool {
+    TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), timeout).is_ok()
+}
+
+fn ensure_control_port() -> Result<u16, String> {
+    let port = control_port();
+    if control_port_reachable(port, Duration::from_secs(2)) {
+        return Ok(port);
+    }
+    log::info!(
+        "SparkProxy tunnel idarəetmə portu {} cavab vermir; xidmət başladılır",
+        port
+    );
+    let started = start_tunnel_service();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(400));
+        if control_port_reachable(port, Duration::from_secs(1)) {
+            return Ok(port);
+        }
+    }
+    Err(format!(
+        "SparkProxy tunnel xidməti ilə əlaqə yoxdur (port {}, xidmət başlatma: {}). SparkProxy VPN quraşdırılıbmı?",
+        port, started
+    ))
+}
+
+// ------------------------------------------------------------------ tunnel connection
+struct Tunnel {
+    country: String,
+    writer: TcpStream,
+    alive: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    expect_replace: Arc<AtomicBool>,
+}
+
+static TUNNEL: Mutex<Option<Tunnel>> = Mutex::new(None);
+
+impl Tunnel {
+    fn shutdown(&mut self, send_stop: bool) {
+        self.stop.store(true, Ordering::SeqCst);
+        if send_stop {
+            let _ = self.writer.write_all(b"{\"op\":\"stop\"}\n");
+            let _ = self.writer.flush();
+        }
+        let _ = self.writer.shutdown(Shutdown::Both);
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.writer.shutdown(Shutdown::Both);
+    }
+}
+
+fn spawn_reader(
+    mut reader: BufReader<TcpStream>,
+    country: String,
+    alive: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    expect_replace: Arc<AtomicBool>,
+) {
+    thread::spawn(move || {
+        let mut line = String::new();
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let t = line.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(t) else {
+                        continue;
+                    };
+                    let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+                    match ev {
+                        "stopped" => {
+                            alive.store(false, Ordering::SeqCst);
+                            if !expect_replace.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst)
+                            {
+                                let msg = v
+                                    .get("message")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(160)
+                                    .collect::<String>();
+                                log::warning!("VPN tunnel dayandı [{}]: {}", country, msg);
+                            }
+                            break;
+                        }
+                        "error" => {
+                            alive.store(false, Ordering::SeqCst);
+                            if !stop.load(Ordering::SeqCst) {
+                                let msg = v
+                                    .get("message")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(160)
+                                    .collect::<String>();
+                                log::warning!("VPN tunnel xətası [{}]: {}", country, msg);
+                            }
+                        }
+                        _ => {
+                            if !stop.load(Ordering::SeqCst) {
+                                log::info!("VPN tunnel hadisəsi [{}]: {}", country, ev);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock
+                    {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        if !stop.load(Ordering::SeqCst) {
+            alive.store(false, Ordering::SeqCst);
+            log::info!("VPN idarəetmə bağlantısı bitti [{}]", country);
+        }
+    });
+}
+
+/// Reads one JSON event line before `deadline`. `Ok(None)` = timeout.
+fn read_event(
+    reader: &mut BufReader<TcpStream>,
+    line: &mut String,
+    deadline: Instant,
+) -> Result<Option<Value>, String> {
+    loop {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        line.clear();
+        match reader.read_line(line) {
+            Ok(0) => return Err("bağlantı bağlandı".into()),
+            Ok(_) => {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                return match serde_json::from_str::<Value>(t) {
+                    Ok(v) => Ok(Some(v)),
+                    Err(_) => Ok(Some(Value::Null)),
+                };
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn open_tunnel(
+    port: u16,
+    token: &str,
+    code: &str,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Tunnel, String> {
+    let stream = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(3),
+    )
+    .map_err(|e| format!("idarəetmə portuna qoşulma ({}): {}", port, e))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("tunnel socket clone: {}", e))?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+
+    writer
+        .write_all(b"{\"op\":\"hello\"}\n")
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("hello göndərilmədi: {}", e))?;
+    let hello_deadline = Instant::now() + Duration::from_secs(4);
+    let mut hello_ok = false;
+    while Instant::now() < hello_deadline {
+        if cancel() {
+            return Err("ləğv edildi".into());
+        }
+        match read_event(&mut reader, &mut line, hello_deadline)? {
+            Some(v) => {
+                if v.get("event").and_then(|x| x.as_str()) == Some("hello") {
+                    hello_ok = true;
+                    break;
+                }
+            }
+            None => continue,
+        }
+    }
+    if !hello_ok {
+        return Err("tunnel 'hello' cavabı alınmadı".into());
+    }
+
+    let req = serde_json::json!({
+        "op": "start",
+        "token": token,
+        "country": code,
+    })
+    .to_string()
+        + "\n";
+    writer
+        .write_all(req.as_bytes())
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("start göndərilmədi: {}", e))?;
+    // The request is never logged (it contains the device token).
+    log::info!("VPN tunnel başladılır: {} (port {})", code, port);
+
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let mut ready = false;
+    let mut last_ev = String::new();
+    while Instant::now() < deadline {
+        if cancel() {
+            return Err("ləğv edildi".into());
+        }
+        match read_event(&mut reader, &mut line, deadline)? {
+            Some(v) => {
+                if v.is_null() {
+                    continue;
+                }
+                let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("?").to_string();
+                if ev == "ready" {
+                    ready = true;
+                    break;
+                }
+                if ev == "stopped" || ev == "error" {
+                    let msg = v
+                        .get("message")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .chars()
+                        .take(160)
+                        .collect::<String>();
+                    return Err(format!("tunnel '{}': {}", ev, msg));
+                }
+                if ev != last_ev {
+                    log::info!("VPN tunnel hadisəsi [{}]: {}", code, ev);
+                    last_ev = ev;
+                }
+            }
+            None => continue,
+        }
+    }
+    if !ready {
+        return Err("35 saniyə ərzində tunnel 'ready' olmadı".into());
+    }
+    let up_deadline = Instant::now() + Duration::from_secs(4);
+    while !win::tunnel_adapter_up() && Instant::now() < up_deadline {
+        if cancel() {
+            return Err("ləğv edildi".into());
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    if !win::tunnel_adapter_up() {
+        return Err("tunnel 'ready' dedi, amma SparkProxy adapteri qalxmadı".into());
+    }
+
+    let alive = Arc::new(AtomicBool::new(true));
+    let stop = Arc::new(AtomicBool::new(false));
+    let expect_replace = Arc::new(AtomicBool::new(false));
+    spawn_reader(
+        reader,
+        code.to_string(),
+        alive.clone(),
+        stop.clone(),
+        expect_replace.clone(),
+    );
+    Ok(Tunnel {
+        country: code.to_string(),
+        writer,
+        alive,
+        stop,
+        expect_replace,
+    })
+}
+
+// ------------------------------------------------------------------ process management
+fn kill_procs(names: &[&str]) -> usize {
     let mut killed = 0usize;
     for _ in 0..3 {
-        let procs = win::list_processes();
         let mut found = false;
         let mut killed_this_round = false;
-        for p in procs {
-            if NAMES.iter().any(|n| p.name.eq_ignore_ascii_case(n)) {
+        for p in win::list_processes() {
+            if names.iter().any(|n| p.name.eq_ignore_ascii_case(n)) {
                 found = true;
                 if win::terminate_pid(p.pid) {
                     killed += 1;
@@ -709,37 +597,277 @@ pub fn terminate_all() -> usize {
         if !found {
             break;
         }
-        // Wait for the processes to exit (or for the access-denied ones to
-        // prove they cannot be terminated) before re-checking.
-        let deadline = Instant::now() + Duration::from_millis(1600);
+        let deadline = Instant::now() + Duration::from_millis(1400);
         while Instant::now() < deadline {
             let still = win::list_processes()
                 .iter()
-                .any(|p| NAMES.iter().any(|n| p.name.eq_ignore_ascii_case(n)));
+                .any(|p| names.iter().any(|n| p.name.eq_ignore_ascii_case(n)));
             if !still {
                 break;
             }
-            thread::sleep(Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(90));
         }
         if !killed_this_round {
             break;
         }
     }
-    for _ in 0..20 {
+    killed
+}
+
+fn leftover_procs(names: &[&str]) -> Vec<String> {
+    win::list_processes()
+        .into_iter()
+        .filter(|p| names.iter().any(|n| p.name.eq_ignore_ascii_case(n)))
+        .map(|p| format!("{}({})", p.name, p.pid))
+        .collect()
+}
+
+fn stop_current_tunnel() -> bool {
+    let port = control_port();
+    let Ok(mut s) = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(2),
+    ) else {
+        return false;
+    };
+    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = s.write_all(b"{\"op\":\"stop\"}\n");
+    let _ = s.flush();
+    thread::sleep(Duration::from_millis(150));
+    true
+}
+
+/// Stops SparkProxy's desktop app and helper so they cannot fight our tunnel
+/// and waits for their tunnel to go down (killing the app closes its control
+/// connection, which stops the runner it owned).
+fn evict_spark_app() {
+    let killed = kill_procs(APP_PROCS);
+    if killed > 0 {
+        log::info!(
+            "SparkProxy tətbiqi dayandırıldı ({} proses) — VPN idarəsi ələ alınır",
+            killed
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !win::tunnel_adapter_up() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    if win::tunnel_adapter_up() {
+        log::info!("SparkProxy adapteri hələ də qalxıqdır; tunnel 'stop' göndərilir");
+        let _ = stop_current_tunnel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && win::tunnel_adapter_up() {
+            thread::sleep(Duration::from_millis(120));
+        }
+    }
+}
+
+/// Connects to `target` (or switches from the current country to `target`).
+/// Returns `(success, was_connected_before)`.
+pub fn connect_or_switch(target: &Country, cancel: &dyn Fn() -> bool) -> (bool, bool) {
+    let st0 = spark_status();
+    let was_connected = st0.connected;
+    log::info!(
+        "connect_or_switch: target={} [{}] was_connected={} managed={} cur={} adapter={}",
+        target.name,
+        target.code,
+        was_connected,
+        st0.managed,
+        st0.conn_key,
+        st0.adapter_up
+    );
+    if st0.managed && st0.adapter_up && st0.conn_key.eq_ignore_ascii_case(target.code) {
+        log::info!("artıq həmin ölkəyə bizim tunnel ilə qoşuludur; təkrar qoşulma gözlənilmir");
+        return (true, true);
+    }
+    if cancel() {
+        return (false, was_connected);
+    }
+
+    // If we already own a tunnel (previous country), mark it as intentionally
+    // replaced before the new start stops it on the service side. With a live
+    // tunnel of our own there is no SparkProxy desktop app to evict, and we
+    // must not wait for the adapter to drop (it stays up until the new start).
+    let have_tunnel = {
+        let g = TUNNEL.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_ref() {
+            Some(t) => {
+                t.expect_replace.store(true, Ordering::SeqCst);
+                t.alive.load(Ordering::SeqCst)
+            }
+            None => false,
+        }
+    };
+
+    if !have_tunnel {
+        evict_spark_app();
+        if cancel() {
+            return (false, was_connected);
+        }
+    }
+    let port = match ensure_control_port() {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("{}", e);
+            return (false, was_connected);
+        }
+    };
+    let token = match device_token() {
+        Ok(t) => t,
+        Err(e) => {
+            log::error!("SparkProxy cihaz tokeni alınmadı: {}", e);
+            return (false, was_connected);
+        }
+    };
+    if cancel() {
+        return (false, was_connected);
+    }
+    let t0 = Instant::now();
+    let new_tunnel = match open_tunnel(port, &token, target.code, cancel) {
+        Ok(t) => t,
+        Err(e) => {
+            log::warning!(
+                "VPN qoşulmadı: {} [{}]: {}",
+                target.name,
+                target.code,
+                e
+            );
+            // If the old tunnel was not replaced after all, let it be logged normally.
+            {
+                let g = TUNNEL.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(t) = g.as_ref() {
+                    if t.alive.load(Ordering::SeqCst) {
+                        t.expect_replace.store(false, Ordering::SeqCst);
+                    }
+                }
+            }
+            return (false, was_connected);
+        }
+    };
+    drop(token);
+
+    let old = {
+        let mut g = TUNNEL.lock().unwrap_or_else(|e| e.into_inner());
+        g.replace(new_tunnel)
+    };
+    if let Some(mut o) = old {
+        o.expect_replace.store(true, Ordering::SeqCst);
+        o.shutdown(false);
+        log::info!("köhnə VPN tunnel bağlantısı bağlandı [{}]", o.country);
+    }
+
+    let info = egress_info(Duration::from_secs(4));
+    log::info!(
+        "qoşuldu: {} [{}] ({:.1}s) egress={} ({})",
+        target.name,
+        target.code,
+        t0.elapsed().as_secs_f64(),
+        info.as_ref()
+            .and_then(|i| i.get("query"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("?"),
+        info.as_ref()
+            .and_then(|i| i.get("countryCode"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+    );
+    (true, was_connected)
+}
+
+/// Disconnects the VPN: stops our tunnel (or a foreign one over the control
+/// port) and waits for the SparkProxy adapter to go down.
+pub fn disconnect(cancel: &dyn Fn() -> bool) -> bool {
+    let st = spark_status();
+    let old = {
+        let mut g = TUNNEL.lock().unwrap_or_else(|e| e.into_inner());
+        g.take()
+    };
+    if !st.adapter_up && old.is_none() {
+        log::info!("disconnect: artıq qoşulu deyil");
+        return true;
+    }
+    if let Some(mut t) = old {
+        log::info!("VPN ayrılır [{}] (idarəetmə bağlantısı ilə)", t.country);
+        t.expect_replace.store(true, Ordering::SeqCst);
+        t.shutdown(true);
+    } else {
+        log::info!("VPN ayrılır (tunnel 'stop' ilə)");
+        let _ = stop_current_tunnel();
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if !win::tunnel_adapter_up() {
+            log::info!("disconnect: ok");
+            return true;
+        }
+        if cancel() && Instant::now() > deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    if win::tunnel_adapter_up() {
+        // Something (usually the SparkProxy desktop app) is fighting the
+        // disconnect: stop it, then ask the tunnel to stop once more.
+        log::info!("VPN adapteri hələ qalxıqdır; SparkProxy tətbiqi dayandırılıb yenidən sınanılır");
+        let _ = kill_procs(APP_PROCS);
+        let _ = stop_current_tunnel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !win::tunnel_adapter_up() {
+                log::info!("disconnect: ok (fallback)");
+                return true;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+    }
+    log::warning!("disconnect: adapter hələ də qalxıqdır");
+    false
+}
+
+/// Ends all SparkProxy VPN tasks: disconnects, terminates the SparkProxy
+/// desktop/helper processes (the tunnel service itself is left alone so the
+/// next run can still use it) and waits for the VPN adapter to go down.
+/// Returns the number of processes terminated.
+pub fn terminate_all() -> usize {
+    let _ = disconnect(&|| false);
+    let mut killed = kill_procs(ALL_PROCS);
+    // End a user-owned spark-tunnel.exe copy if one exists, but never touch
+    // the Windows service binary (C:\Program Files\SparkProxy Tunnel\...).
+    let user_dir = spark_dir()
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    for p in win::list_processes() {
+        if !p.name.eq_ignore_ascii_case("spark-tunnel.exe") {
+            continue;
+        }
+        if let Some(path) = win::process_image_path(p.pid) {
+            let lp = path.replace('/', "\\").to_ascii_lowercase();
+            if lp.starts_with(&user_dir) && win::terminate_pid(p.pid) {
+                killed += 1;
+            }
+        }
+    }
+    for _ in 0..25 {
         if !win::tunnel_adapter_up() {
             break;
         }
         thread::sleep(Duration::from_millis(100));
     }
-    let left: Vec<String> = win::list_processes()
-        .into_iter()
-        .filter(|p| NAMES.iter().any(|n| p.name.eq_ignore_ascii_case(n)))
-        .map(|p| format!("{}({})", p.name, p.pid))
-        .collect();
+    {
+        let mut g = TUNNEL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut t) = g.take() {
+            t.shutdown(false);
+        }
+    }
+    let left = leftover_procs(ALL_PROCS);
     log::info!(
-        "SparkProxy VPN sonlandırıldı: {} proses, xidmət stop: {}, qalan: {}",
+        "SparkProxy VPN sonlandırıldı: {} proses, adapter_up={}, qalan: {}",
         killed,
-        svc_stopped,
+        win::tunnel_adapter_up(),
         if left.is_empty() {
             "yoxdur".to_string()
         } else {
@@ -753,4 +881,22 @@ pub fn find_country(code: &str) -> Option<&'static Country> {
     COUNTRIES
         .iter()
         .find(|c| c.code.eq_ignore_ascii_case(code.trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_file_path() {
+        let p = token_file();
+        assert!(p.ends_with("flutter_secure_storage.dat"));
+        assert!(p.to_string_lossy().contains("com.sparkproxy"));
+    }
+
+    #[test]
+    fn control_port_has_fallback() {
+        let p = control_port();
+        assert!(p >= 1024);
+    }
 }

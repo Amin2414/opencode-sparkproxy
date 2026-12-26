@@ -58,9 +58,19 @@ pub struct UiSnapshot {
 pub struct SharedUi {
     pub snap: Mutex<UiSnapshot>,
     pub pause_toggle: AtomicBool,
+    pub paused_flag: AtomicBool,
     pub disconnect_requested: AtomicBool,
+    /// Set when the user explicitly asked to disconnect the VPN, so the
+    /// engine does not auto-reconnect until automation is toggled or the app
+    /// reconnects for a limit switch.
+    pub vpn_manual_disconnect: AtomicBool,
     pub exit_requested: AtomicBool,
     pub engine_done: AtomicBool,
+    pub update_check_requested: AtomicBool,
+    pub update_status: Mutex<String>,
+    /// An update installer is running (skip our own VPN/process cleanup so
+    /// the installer can do its job).
+    pub updating: AtomicBool,
 }
 
 impl SharedUi {
@@ -71,10 +81,27 @@ impl SharedUi {
                 ..Default::default()
             }),
             pause_toggle: AtomicBool::new(false),
+            paused_flag: AtomicBool::new(false),
             disconnect_requested: AtomicBool::new(false),
+            vpn_manual_disconnect: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
             engine_done: AtomicBool::new(false),
+            update_check_requested: AtomicBool::new(false),
+            update_status: Mutex::new(String::new()),
+            updating: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_update_status(&self, text: impl Into<String>) {
+        let mut s = self.update_status.lock().unwrap_or_else(|e| e.into_inner());
+        *s = text.into();
+    }
+
+    pub fn update_status(&self) -> String {
+        self.update_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn snapshot(&self) -> UiSnapshot {
@@ -433,6 +460,10 @@ impl LimitHandler {
             if ok {
                 connected = true;
                 target = Some(cand);
+                // A successful switch overrides an earlier manual disconnect.
+                self.shared
+                    .vpn_manual_disconnect
+                    .store(false, Ordering::SeqCst);
                 break;
             }
             if cancel() {
@@ -872,15 +903,39 @@ pub fn run_engine(shared: Arc<SharedUi>, opts: EngineOptions) -> i32 {
     let mut test_started: Option<Instant> = None;
     let mut exit_code = 0;
     let mut cleanup_done = false;
+    let mut auto_connect_at: Option<Instant> = None;
+    let mut auto_connect_bad: Vec<String> = Vec::new();
+
+    if opts.test_limit.is_none() {
+        // Startup update check (delayed so the VPN/OpenCode watcher settles).
+        let sh = shared.clone();
+        thread::spawn(move || {
+            for _ in 0..12 {
+                if sh.exit_requested.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+            if !sh.exit_requested.load(Ordering::SeqCst) {
+                crate::updater::check_now(&sh, true);
+            }
+        });
+    }
 
     loop {
         if shared.exit_requested.load(Ordering::SeqCst) {
             break;
         }
 
+        if shared.update_check_requested.swap(false, Ordering::SeqCst) {
+            let sh = shared.clone();
+            thread::spawn(move || crate::updater::check_now(&sh, false));
+        }
+
         // Tray actions: pause toggle / disconnect.
         if shared.pause_toggle.swap(false, Ordering::SeqCst) {
             paused = !paused;
+            shared.paused_flag.store(paused, Ordering::SeqCst);
             if paused {
                 log::info!("AVTOMATİKA DAYANDIRILDI (tray)");
                 if let Some(w) = worker.take() {
@@ -890,19 +945,23 @@ pub fn run_engine(shared: Arc<SharedUi>, opts: EngineOptions) -> i32 {
                 restarting.store(false, Ordering::SeqCst);
                 shared.set_busy(None);
                 shared.set_event("Avtomatika dayandırıldı", false);
-                spark::disconnect(&|| shared.exit_requested.load(Ordering::SeqCst));
+                // The VPN stays connected: the user may still be working.
                 cached_svc = None;
             } else {
                 log::info!("AVTOMATİKA BAŞLADILDI (tray)");
                 shared.set_event("İzlənilir", false);
                 shared.clear_error();
+                shared.vpn_manual_disconnect.store(false, Ordering::SeqCst);
+                auto_connect_at = None;
+                auto_connect_bad.clear();
                 was_oc_running = false;
             }
             refresh_snapshot(&shared, paused, was_oc_running, false);
         }
-        if shared.disconnect_requested.swap(false, Ordering::SeqCst) && !paused {
+        if shared.disconnect_requested.swap(false, Ordering::SeqCst) {
             if !restarting.load(Ordering::SeqCst) {
-                log::info!("VPN ayrılması istənildi (tray)");
+                log::info!("VPN ayrılması istənildi (tray/GUI)");
+                shared.vpn_manual_disconnect.store(true, Ordering::SeqCst);
                 shared.set_busy(Some("VPN ayrılır…"));
                 let ok = spark::disconnect(&|| shared.exit_requested.load(Ordering::SeqCst));
                 shared.set_busy(None);
@@ -934,7 +993,6 @@ pub fn run_engine(shared: Arc<SharedUi>, opts: EngineOptions) -> i32 {
                     &mut test_started,
                     paused,
                 );
-                was_oc_running = false;
                 exit_code = 0;
                 shared.exit_requested.store(true, Ordering::SeqCst);
                 break;
@@ -988,7 +1046,6 @@ pub fn run_engine(shared: Arc<SharedUi>, opts: EngineOptions) -> i32 {
                 &mut test_started,
                 paused,
             );
-            was_oc_running = false;
             if was_test {
                 exit_code = 2;
             } else {
@@ -998,6 +1055,64 @@ pub fn run_engine(shared: Arc<SharedUi>, opts: EngineOptions) -> i32 {
             break;
         }
         was_oc_running = oc_running;
+
+        // Keep the VPN connected while OpenCode is running (unless the user
+        // explicitly disconnected it from the tray/GUI). The limit flow
+        // (`restarting`) does its own switching and skips this block.
+        if oc_running && !shared.vpn_manual_disconnect.load(Ordering::SeqCst) {
+            let st = spark::spark_status();
+            if st.connected {
+                auto_connect_bad.clear();
+                auto_connect_at = None;
+            } else {
+                let due = auto_connect_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(8))
+                    .unwrap_or(true);
+                if due {
+                    auto_connect_at = Some(Instant::now());
+                    let used = state::used_list();
+                    let bad = state::bad_list();
+                    let seq = state::sequence(&used, &bad);
+                    let cand = seq
+                        .into_iter()
+                        .find(|c| !auto_connect_bad.iter().any(|b| b.eq_ignore_ascii_case(c.code)));
+                    match cand {
+                        Some(c) => {
+                            log::info!(
+                                "VPN qoşulu deyil, OpenCode işləyir — avtomatik qoşulur: {} [{}]",
+                                c.name,
+                                c.code
+                            );
+                            shared.set_busy(Some(&format!("VPN qoşulur: {} [{}]…", c.name, c.code)));
+                            let cancel = || {
+                                shared.exit_requested.load(Ordering::SeqCst)
+                                    || shared.paused_flag.load(Ordering::SeqCst)
+                                    || shared.pause_toggle.load(Ordering::SeqCst)
+                            };
+                            let (ok, _) = spark::connect_or_switch(&c, &cancel);
+                            shared.set_busy(None);
+                            if ok {
+                                auto_connect_bad.clear();
+                                log::info!("VPN avtomatik qoşuldu: {} [{}]", c.name, c.code);
+                                shared.set_event(format!("VPN qoşuldu: {}", c.code), false);
+                            } else if !cancel() {
+                                log::warning!(
+                                    "VPN avtomatik qoşulmadı: {} [{}] — növbəti ölkə sınanacaq",
+                                    c.name,
+                                    c.code
+                                );
+                                auto_connect_bad.push(c.code.to_string());
+                            }
+                        }
+                        None => {
+                            if auto_connect_bad.len() >= COUNTRIES.len() {
+                                auto_connect_bad.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         if let Some(s) = svc.clone() {
             let key = (s.pid, s.port, s.password.clone());
@@ -1079,12 +1194,16 @@ pub fn run_engine(shared: Arc<SharedUi>, opts: EngineOptions) -> i32 {
     }
     log::info!("watcher dayandı");
     if opts.disconnect_on_exit && !cleanup_done {
-        if !paused {
-            let _ = spark::disconnect(&|| false);
-        }
-        if !opts.exit_after_test {
-            // Tray exit / normal shutdown: end all SparkProxy VPN tasks too.
-            spark::terminate_all();
+        if shared.updating.load(Ordering::SeqCst) {
+            log::info!("yeniləmə quraşdırılır — VPN prosess təmizliyi quraşdırıcıya buraxılır");
+        } else {
+            if !paused {
+                let _ = spark::disconnect(&|| false);
+            }
+            if !opts.exit_after_test {
+                // Tray exit / normal shutdown: end all SparkProxy VPN tasks too.
+                spark::terminate_all();
+            }
         }
     }
     shared.engine_done.store(true, Ordering::SeqCst);

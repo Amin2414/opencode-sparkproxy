@@ -92,24 +92,18 @@ New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
 Copy-Item -LiteralPath $appExe -Destination (Join-Path $portableDir 'opencode-sparkproxy.exe') -Force
 
 $readmeTxt = @"
-OpenCode-SparkProxy $version (portable)
+OpenCode-SparkProxy $version (portable) - M2026201206 · M656a2
 
-1) Bu qovluqda "opencode-sparkproxy.exe" faylini işə salın. Sistem treydə yaşıl/göy ikon görünəcək.
-2) Tray ikonuna sağ/sol klik edin:
-   - OpenCode / SparkProxy VPN vəziyyəti
-   - "Bu gün istifadə olunan ölkələr"
-   - "Avtomatikanı dayandır" / "Avtomatikanı başlat"
-   - "VPN-i ayır", "Watcher logunu aç", "Haqqında", "Çıxış"
-3) OpenCode-un pulsuz gündəlik limiti dolanda proqram bütün OpenCode pəncərələrini bağlayır,
-   SparkProxy VPN-i növbəti istifadə olunmamış ölkəyə keçirir, OpenCode-u yenidən açır və
-   cari söhbətə "continue" göndərir.
-4) OpenCode-u əl ilə bağlasanız, VPN avtomatik ayrılır və izləmə dayanır. Yenidən açanda
-   izləmə avtomatik davam edir.
-5) Portable versiya autostart yazmır. Autostart və "Proqramlar" siyahısı üçün
-   OpenCode-SparkProxy-Setup.exe quraşdırıcısından istifadə edin.
+1) Bu qovluqda "opencode-sparkproxy.exe" faylini işə salın. Tray ikonu və idarəetmə pəncərəsi (GUI) açılır.
+2) Tray ikonuna sol klik / iki klik və ya sağ klik -> "Pəncərəni aç": canlı vəziyyət, bu gün istifadə olunan ölkələr, işləməyən ölkələr, log quyruğu və düymələr.
+3) Düymələr: Avtomatikanı dayandır/başlat, VPN-i ayır, İşləməyən ölkələri təmizlə, Log faylını aç, Yeniləməni yoxla, Gizlət, Çıxış.
+4) OpenCode-un pulsuz gündəlik limiti dolanda proqram bütün OpenCode pəncərələrini bağlayır, SparkProxy VPN-i birbaşa tunnel idarəetmə portu ilə növbəti istifadə olunmamış ölkəyə keçirir (siçan göstəricisi istifadə olunmur), OpenCode-u yenidən açır və cari söhbətə "continue" göndərir.
+5) VPN SparkProxy-nin öz idarəetmə protokolu ilə idarə olunur; SparkProxy.exe / spark-agent.exe zərurət yarananda dayandırılır. VPN OpenCode işləyərkən qoşulu saxlanılır; "VPN-i ayır" seçsəniz əl ilə ayrılmış sayılır.
+6) OpenCode-u əl ilə bağlasanız, izləmə dayanır, VPN ayrılır, SparkProxy VPN tapşırıqları sonlandırılır və tətbiq çıxır.
+7) Yeniləmələr GitHub release-lərindən yoxlanılır ("Yeniləməni yoxla" və ya açılışda avtomatik).
+8) Portable versiya autostart, Uninstall və qısayol yazmır. Onlar üçün OpenCode-SparkProxy-Setup.exe quraşdırıcısını işlədin.
 
-Qeyd: SparkProxy VPN əvvəlcədən quraşdırılmalıdır. VPN dəyişdirilərkən siçan göstəricisi
-hər klikdə qısa müddətə (~0,1 saniyə) tıklama nöqtəsinə sıçrayıb yerinə qayıdır.
+Qeyd: SparkProxy VPN əvvəlcədən quraşdırılmalı və hesaba giriş edilməlidir.
 
 Müəllif: Amin İsmayılov <a1000.ism@gmail.com> — MIT lisenziyası
 "@

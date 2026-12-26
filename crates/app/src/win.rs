@@ -1,14 +1,14 @@
 //! Thin wrappers around the Win32 APIs used by the app: process/window
-//! enumeration, TCP listeners, network adapter state, synthetic mouse/keyboard
-//! input and registry helpers. No unsafe code leaks into the other modules.
+//! enumeration, TCP listeners, network adapter state and registry helpers.
+//! No unsafe code leaks into the other modules.
+#![allow(dead_code)]
 
 use std::ffi::c_void;
 use std::mem::size_of;
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, COLORREF, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, POINT,
-    RECT, TRUE,
+    CloseHandle, BOOL, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, RECT, TRUE,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetExtendedTcpTable, GetIfTable2, MIB_IF_TABLE2, TCP_TABLE_OWNER_PID_LISTENER,
@@ -26,11 +26,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetCursorPos, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetCursorPos, SetLayeredWindowAttributes,
-    SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST,
-    LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWMINIMIZED, SW_SHOWNORMAL,
+    EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, GWL_EXSTYLE, GWL_STYLE,
 };
 
 #[derive(Clone, Debug)]
@@ -163,10 +160,12 @@ pub fn listening_ports_by_pid() -> Vec<(u32, u16)> {
             if off + 24 > bytes.len() {
                 break;
             }
-            let local_addr = u32::from_ne_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]);
+            let local_addr =
+                u32::from_ne_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]);
             let local_port_raw = u16::from_ne_bytes([bytes[off + 8], bytes[off + 9]]);
             let port = u16::from_be(local_port_raw);
-            let pid = u32::from_ne_bytes([bytes[off + 20], bytes[off + 21], bytes[off + 22], bytes[off + 23]]);
+            let pid =
+                u32::from_ne_bytes([bytes[off + 20], bytes[off + 21], bytes[off + 22], bytes[off + 23]]);
             // 127.0.0.1 in little-endian memory is [127, 0, 0, 1]
             let ip = local_addr.to_ne_bytes();
             if (ip == [127, 0, 0, 1] || ip == [0, 0, 0, 0]) && port != 0 {
@@ -200,37 +199,19 @@ pub fn tunnel_adapter_up() -> bool {
 }
 
 // ------------------------------------------------------------------ windows
-pub fn enum_windows_class_title(class: &str, title_contains: &str) -> Vec<HWND> {
+/// All top-level windows (visible or not) with non-empty title/class.
+pub fn list_top_level_windows() -> Vec<HWND> {
     struct Ctx {
-        class: String,
-        title: String,
         out: Vec<HWND>,
     }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
-        let mut cbuf = [0u16; 256];
-        let n = GetClassNameW(hwnd, &mut cbuf);
-        let cls = String::from_utf16_lossy(&cbuf[..n.max(0) as usize]);
-        if cls == ctx.class {
-            let mut tbuf = [0u16; 512];
-            let tn = GetWindowTextW(hwnd, &mut tbuf);
-            let title = String::from_utf16_lossy(&tbuf[..tn.max(0) as usize]);
-            if title.to_lowercase().contains(&ctx.title) {
-                ctx.out.push(hwnd);
-            }
-        }
+        ctx.out.push(hwnd);
         TRUE
     }
-    let mut ctx = Ctx {
-        class: class.to_string(),
-        title: title_contains.to_lowercase(),
-        out: Vec::new(),
-    };
+    let mut ctx = Ctx { out: Vec::new() };
     unsafe {
-        let _ = EnumWindows(
-            Some(cb),
-            LPARAM(&mut ctx as *mut Ctx as isize),
-        );
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     ctx.out
 }
@@ -243,6 +224,26 @@ pub fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
+pub fn window_visible(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() }
+}
+
+pub fn window_iconic(hwnd: HWND) -> bool {
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
+pub fn window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+pub fn window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
 pub fn window_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
     let mut r = RECT::default();
     unsafe {
@@ -251,106 +252,32 @@ pub fn window_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
     (r.left, r.top, r.right, r.bottom)
 }
 
-pub fn window_is_visible(hwnd: HWND) -> bool {
-    unsafe { IsWindowVisible(hwnd).as_bool() }
+pub fn window_style(hwnd: HWND) -> u32 {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, GWL_STYLE) as u32 }
 }
 
-pub fn window_is_iconic(hwnd: HWND) -> bool {
-    unsafe { IsIconic(hwnd).as_bool() }
+pub fn window_exstyle(hwnd: HWND) -> u32 {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 }
 }
 
-pub fn window_exstyle(hwnd: HWND) -> i32 {
-    unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) }
-}
-
-pub fn window_set_exstyle(hwnd: HWND, ex: i32) {
+pub fn set_foreground(hwnd: HWND) {
     unsafe {
-        SetWindowLongW(hwnd, GWL_EXSTYLE, ex);
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
     }
 }
 
-pub fn show_normal(hwnd: HWND) {
+pub fn show_window(hwnd: HWND, cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD) {
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-    }
-}
-
-pub fn show_minimized(hwnd: HWND) {
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWMINIMIZED);
+        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, cmd);
     }
 }
 
 pub fn hide_window(hwnd: HWND) {
     unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-    }
-}
-
-pub fn make_topmost(hwnd: HWND, x: i32, y: i32) {
-    unsafe {
-        let _ = SetWindowPos(
+        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
             hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
         );
-    }
-}
-
-/// Moves the window without changing its z-order and without activating it.
-pub fn move_no_zorder(hwnd: HWND, x: i32, y: i32) {
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            HWND::default(),
-            x,
-            y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-}
-
-pub fn make_notopmost(hwnd: HWND, move_to: Option<(i32, i32)>, no_activate: bool) {
-    unsafe {
-        if let Some((x, y)) = move_to {
-            let mut flags = SWP_NOSIZE | SWP_NOZORDER;
-            if no_activate {
-                flags |= SWP_NOACTIVATE;
-            }
-            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, 0, 0, flags);
-        } else {
-            let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-            if no_activate {
-                flags |= SWP_NOACTIVATE;
-            }
-            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-        }
-    }
-}
-
-pub fn set_layered_alpha(hwnd: HWND, alpha: u8) {
-    unsafe {
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-    }
-}
-
-pub fn cursor_pos() -> (i32, i32) {
-    let mut p = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut p);
-    }
-    (p.x, p.y)
-}
-
-pub fn set_cursor_pos(x: i32, y: i32) {
-    unsafe {
-        let _ = SetCursorPos(x, y);
     }
 }
 

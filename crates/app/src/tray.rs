@@ -1,5 +1,7 @@
-//! Windows system tray icon + popup menu (status, daily used countries,
-//! stop/start automation, disconnect VPN, open log, about, exit).
+//! Windows system tray icon + popup menu and the host message loop for the
+//! main GUI window. Left click opens the GUI, right click shows the menu
+//! (status, daily used countries, stop/start automation, disconnect VPN,
+//! update check, open log, about, exit).
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -8,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -17,17 +19,17 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadCursorW, LoadIconW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, TrackPopupMenuEx, TranslateMessage, KillTimer, CREATESTRUCTW,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, TrackPopupMenuEx, TranslateMessage, KillTimer, CREATESTRUCTW,
     GWLP_USERDATA, HICON, HMENU, IDC_ARROW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
     MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
-    WNDCLASSEXW, WNDCLASS_STYLES, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE,
-    WM_NULL, WM_RBUTTONUP, WM_TIMER, WS_OVERLAPPED,
+    WNDCLASSEXW, WNDCLASS_STYLES, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WM_TIMER, WS_OVERLAPPED,
 };
-use windows::Win32::Foundation::POINT;
 
 use crate::countries::COUNTRIES;
 use crate::engine::{SharedUi, UiSnapshot};
+use crate::gui;
 use crate::util;
 
 const TRAY_UID: u32 = 1;
@@ -39,10 +41,13 @@ const ID_DISCONNECT: usize = 1002;
 const ID_LOG: usize = 1003;
 const ID_ABOUT: usize = 1004;
 const ID_EXIT: usize = 1005;
+const ID_WINDOW: usize = 1006;
+const ID_UPDATE: usize = 1007;
 
 struct TrayCtx {
     shared: Arc<SharedUi>,
     hwnd: HWND,
+    gui: HWND,
     icon_active: HICON,
     icon_idle: HICON,
     icon_error: HICON,
@@ -51,9 +56,7 @@ struct TrayCtx {
 }
 
 fn load_icon(hinstance: HINSTANCE, id: usize) -> HICON {
-    unsafe {
-        LoadIconW(hinstance, PCWSTR(id as usize as *const u16)).unwrap_or_default()
-    }
+    unsafe { LoadIconW(hinstance, PCWSTR(id as usize as *const u16)).unwrap_or_default() }
 }
 
 fn build_tooltip(snap: &UiSnapshot) -> String {
@@ -74,7 +77,7 @@ fn build_tooltip(snap: &UiSnapshot) -> String {
         "VPN: ayrılıb".to_string()
     };
     let tip = format!(
-        "OpenCode-SparkProxy — {}\n{}\nBu gün: {}/{} ölkə",
+        "OpenCode-SparkProxy — M2026201206 · M656a2\n{}\n{}\nBu gün: {}/{} ölkə",
         state,
         vpn,
         snap.used.len(),
@@ -97,7 +100,12 @@ fn make_nid(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
     nid
 }
 
-unsafe fn menu_append(menu: HMENU, flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS, id: usize, text: &str) {
+unsafe fn menu_append(
+    menu: HMENU,
+    flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS,
+    id: usize,
+    text: &str,
+) {
     let w = util::wide(text);
     let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
 }
@@ -157,10 +165,10 @@ fn show_about(hwnd: HWND) {
         format!("İşləməyən ölkələr (sonda sınanır): {}", bad.join(", "))
     };
     let text = format!(
-        "OpenCode-SparkProxy {}\n\n\
+        "OpenCode-SparkProxy {} — M2026201206 · M656a2\n\n\
 OpenCode-un pulsuz gündəlik limiti dolanda bütün OpenCode pəncərələrini bağlayır, \
-SparkProxy VPN-i növbəti istifadə olunmamış ölkəyə keçirir, OpenCode-u yenidən açır \
-və cari söhbətə «continue» göndərir.\n\n\
+SparkProxy VPN-i birbaşa tunnel idarəetmə portu ilə növbəti istifadə olunmamış ölkəyə keçirir, \
+OpenCode-u yenidən açır və cari söhbətə «continue» göndərir.\n\n\
 İşləməyən ölkələr (qoşulmayan və ya limiti keçməyən) yadda saxlanılır və \
 növbəti dəfə ölkə dəyişmə sırasının sonunda sınanır.\n\n\
 Bu gün istifadə olunan ölkələr: {}/{}\n\
@@ -173,7 +181,7 @@ Log: {}",
         util::log_file().display()
     );
     let wtext = util::wide(&text);
-    let wtitle = util::wide("OpenCode — SparkProxy");
+    let wtitle = util::wide("OpenCode — SparkProxy — M2026201206 · M656a2");
     unsafe {
         let _ = MessageBoxW(
             hwnd,
@@ -267,6 +275,7 @@ unsafe fn show_menu(ctx: &mut TrayCtx) {
     }
     menu_separator(menu);
 
+    menu_append(menu, MF_STRING, ID_WINDOW, "Pəncərəni aç");
     if snap.paused {
         menu_append(menu, MF_STRING, ID_PAUSE, "Avtomatikanı başlat");
     } else {
@@ -278,6 +287,7 @@ unsafe fn show_menu(ctx: &mut TrayCtx) {
         MF_STRING | MF_GRAYED
     };
     menu_append(menu, disc_flags, ID_DISCONNECT, "VPN-i ayır");
+    menu_append(menu, MF_STRING, ID_UPDATE, "Yeniləməni yoxla");
     menu_append(menu, MF_STRING, ID_LOG, "Watcher logunu aç");
     menu_append(menu, MF_STRING, ID_ABOUT, "Haqqında");
     menu_separator(menu);
@@ -290,13 +300,23 @@ unsafe fn show_menu(ctx: &mut TrayCtx) {
     let _ = DestroyMenu(menu);
     let cmd = r.0 as usize;
     match cmd {
+        ID_WINDOW => gui::show(ctx.gui),
         ID_PAUSE => {
             ctx.shared.pause_toggle.store(true, Ordering::SeqCst);
         }
         ID_DISCONNECT => {
             if snap.spark_connected {
+                ctx.shared
+                    .vpn_manual_disconnect
+                    .store(true, Ordering::SeqCst);
                 ctx.shared.disconnect_requested.store(true, Ordering::SeqCst);
             }
+        }
+        ID_UPDATE => {
+            ctx.shared.set_update_status("Yeniləmə yoxlanılır…");
+            ctx.shared
+                .update_check_requested
+                .store(true, Ordering::SeqCst);
         }
         ID_LOG => open_log(),
         ID_ABOUT => show_about(ctx.hwnd),
@@ -321,6 +341,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         let ctx = &mut *ptr;
         if msg == WM_TIMER {
             update_tray(ctx, false);
+            gui::refresh_window(ctx.gui);
             if ctx.shared.engine_done.load(Ordering::SeqCst) {
                 let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
                 PostQuitMessage(0);
@@ -329,7 +350,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         if msg == TRAY_CALLBACK_MSG {
             let ev = (lparam.0 & 0xFFFF) as u32;
-            if ev == WM_LBUTTONUP || ev == WM_RBUTTONUP {
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                gui::show(ctx.gui);
+            } else if ev == WM_RBUTTONUP {
                 show_menu(ctx);
             }
             return LRESULT(0);
@@ -342,12 +365,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-pub fn run_tray(shared: Arc<SharedUi>) -> i32 {
+pub fn run_tray(shared: Arc<SharedUi>, show_gui_at_start: bool) -> i32 {
     unsafe {
         let hmodule = GetModuleHandleW(None).unwrap_or_default();
         let hinstance = HINSTANCE(hmodule.0);
         let class_name = util::wide("OCSPTrayWindow");
-        let title = util::wide("OpenCode-SparkProxy");
+        let title = util::wide("OpenCode-SparkProxy — M2026201206 · M656a2");
         let icon_idle = load_icon(hinstance, 2);
         let icon_active = load_icon(hinstance, 1);
         let icon_error = load_icon(hinstance, 3);
@@ -374,6 +397,7 @@ pub fn run_tray(shared: Arc<SharedUi>) -> i32 {
         let mut ctx = Box::new(TrayCtx {
             shared: shared.clone(),
             hwnd: HWND::default(),
+            gui: HWND::default(),
             icon_active,
             icon_idle,
             icon_error,
@@ -401,6 +425,15 @@ pub fn run_tray(shared: Arc<SharedUi>) -> i32 {
             }
         };
         ctx.hwnd = hwnd;
+
+        // Main GUI window (hidden until requested).
+        let mut gui_storage: Option<Box<gui::GuiCtx>> = None;
+        let gui_hwnd = gui::create(shared.clone(), hinstance, icon_idle, &mut gui_storage);
+        ctx.gui = gui_hwnd;
+        if show_gui_at_start && !gui_hwnd.0.is_null() {
+            gui::show(gui_hwnd);
+        }
+
         update_tray(&mut ctx, true);
         SetTimer(hwnd, TIMER_ID, 500, None);
 
@@ -412,8 +445,12 @@ pub fn run_tray(shared: Arc<SharedUi>) -> i32 {
         let _ = KillTimer(hwnd, TIMER_ID);
         let nid = ctx.nid;
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        if !ctx.gui.0.is_null() {
+            let _ = DestroyWindow(ctx.gui);
+        }
         let _ = DestroyWindow(hwnd);
-        // `ctx` must outlive message processing; drop explicitly after the loop.
+        // Keep `ctx` and `gui_storage` alive until after the message loop.
+        drop(gui_storage);
         drop(ctx);
     }
     0
